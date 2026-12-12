@@ -904,7 +904,14 @@ impl App {
             return;
         };
         let here = my_location(board, &self.me_user);
-        ui.horizontal_wrapped(|ui| {
+        let away = self
+            .shared
+            .lock()
+            .unwrap()
+            .local
+            .current_away(chrono::Local::now().naive_local());
+        let mut chosen: Option<UiMsg> = None;
+        ui.horizontal(|ui| {
             ui.label(RichText::new("あなたは今").color(MUTED));
             ui.label(
                 RichText::new(here.unwrap_or("場所が分かりません"))
@@ -912,7 +919,36 @@ impl App {
                     .size(15.0)
                     .color(INK),
             );
+            // 右端に「今日の居場所」と［申告を外す］(右から置くので、右端の［申告を外す］が先)
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(away.is_some(), egui::Button::new("申告を外す"))
+                    .on_hover_text("ネットワークでの判定に戻します")
+                    .clicked()
+                {
+                    chosen = Some(UiMsg::SetAway(None, None));
+                }
+                egui::ComboBox::from_id_salt("away-combo")
+                    .selected_text(away_combo_text(away))
+                    .width(170.0)
+                    // 8 つの選択肢が全部見える高さ (既定は途中で切れてスクロールになる)
+                    .height(320.0)
+                    .show_ui(ui, |ui| {
+                        for (id, label) in AWAY_CHOICES {
+                            if ui.selectable_label(false, *label).clicked() {
+                                chosen = away_msg(id);
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "在宅・外出・会議・休みを申告します (時間か日付が変わると外れます)",
+                    );
+            });
         });
+        if let Some(UiMsg::SetAway(a, minutes)) = chosen {
+            self.set_away(a, minutes);
+        }
         ui.label(
             RichText::new("PC の場所です。ご本人が PC のそばにいるとは限りません。")
                 .small()
@@ -921,7 +957,7 @@ impl App {
         ui.label(
             RichText::new(format!(
                 "灰色の人は {} 分以上報告がありません (PC が止まっているかもしれません)。\
-                 在宅・外出・会議・休みは、トレイの「今日の居場所」で選べます。",
+                 在宅・外出・会議・休みは、右上の「今日の居場所」かトレイで選べます。",
                 snap.settings.location_stale_minutes()
             ))
             .small()
@@ -1725,6 +1761,17 @@ fn away_msg(id: &str) -> Option<UiMsg> {
 }
 
 /// 「今日の居場所」の見出し。申告中なら `今日の居場所: 会議中 (11:30 まで)`。
+/// ［場所と内線］の「今日の居場所」のプルダウンに出す今の申告。
+fn away_combo_text(away: Option<(Away, chrono::NaiveDateTime)>) -> String {
+    match away {
+        None => "今日の居場所を選ぶ".into(),
+        Some((a, until)) if until.time() == chrono::NaiveTime::MIN => {
+            format!("{} (今日いっぱい)", a.label_ja())
+        }
+        Some((a, until)) => format!("{} ({} まで)", a.label_ja(), until.format("%H:%M")),
+    }
+}
+
 fn away_menu_title(away: Option<(Away, chrono::NaiveDateTime)>) -> String {
     match away {
         None => "今日の居場所 (在宅・外出・会議・休み)".into(),
@@ -1778,9 +1825,9 @@ fn setup_style(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::{
-        AWAY_CHOICES, Extension, Pos2, UiMsg, Vec2, anchored_min, away_menu_title, away_msg,
-        character_choices, clamp_scale, filter_board, link_label, mascot_size, my_location,
-        sender_label, step_scale, when_text,
+        AWAY_CHOICES, Extension, Pos2, UiMsg, Vec2, anchored_min, away_combo_text, away_menu_title,
+        away_msg, character_choices, clamp_scale, filter_board, link_label, mascot_size,
+        my_location, sender_label, step_scale, when_text,
     };
     use hatopo_core::{Away, Board, Directory, Member, Origin, Person};
 
@@ -1932,6 +1979,24 @@ mod tests {
                 d.succ_opt().unwrap().and_hms_opt(0, 0, 0).unwrap()
             ))),
             "今日の居場所: 在宅 (今日いっぱい)"
+        );
+    }
+
+    /// v0.11.0 Ken 依頼: ［場所と内線］の右上のプルダウンにも今の申告を出す
+    #[test]
+    fn away_combo_shows_current_declaration_or_prompt() {
+        let d = chrono::NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+        assert_eq!(away_combo_text(None), "今日の居場所を選ぶ");
+        assert_eq!(
+            away_combo_text(Some((Away::Out, d.and_hms_opt(14, 5, 0).unwrap()))),
+            "外出中 (14:05 まで)"
+        );
+        assert_eq!(
+            away_combo_text(Some((
+                Away::Off,
+                d.succ_opt().unwrap().and_hms_opt(0, 0, 0).unwrap()
+            ))),
+            "休み (今日いっぱい)"
         );
     }
 
