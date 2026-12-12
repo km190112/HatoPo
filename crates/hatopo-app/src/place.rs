@@ -79,12 +79,16 @@ pub fn rescue_px(win: Rect, screens: &[Screen], k: f32) -> Option<Pos2> {
     primary(screens).map(|p| corner_position_px(p.work, win.size(), k))
 }
 
-/// 作業領域に収まる一覧の窓の大きさ。
-pub fn list_size(work: Rect, want: Vec2) -> Vec2 {
-    Vec2::new(want.x.min(work.width()), want.y.min(work.height()))
+/// 作業領域に収まる一覧の窓の中身の大きさ。`frame` はタイトルバーと枠の分で、
+/// 中身 + `frame` (窓の外形) が作業領域に収まるように縮める (タスクバーに隠れないように)。
+pub fn list_size(work: Rect, want: Vec2, frame: Vec2) -> Vec2 {
+    Vec2::new(
+        want.x.min(work.width() - frame.x),
+        want.y.min(work.height() - frame.y),
+    )
 }
 
-/// 一覧の窓の左上。マスコットのすぐ隣 (左が空いていれば左、無ければ右) に、
+/// 一覧の窓の左上。`size` は窓の外形 (タイトルバー込み) の大きさ。マスコットのすぐ隣 (左が空いていれば左、無ければ右) に、
 /// マスコットが画面の下半分にいれば下をそろえ、上半分にいれば上をそろえて置く。
 pub fn list_position(mascot: Rect, work: Rect, size: Vec2) -> Pos2 {
     let left_x = mascot.left() + LIST_OVERLAP - size.x;
@@ -252,9 +256,30 @@ mod tests {
         assert_eq!(list_position(m, work, size).y, 40.0);
         // 小さな画面ではみ出さない
         let small = rect(0.0, 0.0, 700.0, 500.0);
-        let sz = list_size(small, size);
+        let sz = list_size(small, size, Vec2::ZERO);
         assert_eq!(sz, Vec2::new(560.0, 500.0));
         let p = list_position(rect(480.0, 290.0, 700.0, 500.0), small, sz);
         assert!(p.x >= 0.0 && p.y >= 0.0 && p.x + sz.x <= 700.0 && p.y + sz.y <= 500.0);
+    }
+
+    /// 2026-12 Ken 報告: 低い画面で一覧の窓の下がタスクバーに隠れた。
+    /// 中身の大きさだけで収めていて、タイトルバーの分だけはみ出していた
+    #[test]
+    fn list_window_with_title_bar_stays_above_taskbar() {
+        let frame = Vec2::new(16.0, 48.0);
+        // 1280x720 (拡大 200% の 2560x1440) で下に 48 のタスクバー
+        let work = rect(0.0, 0.0, 1280.0, 672.0);
+        let inner = list_size(work, Vec2::new(560.0, 640.0), frame);
+        assert_eq!(inner, Vec2::new(560.0, 624.0));
+        let outer = inner + frame;
+        // 右下のマスコット
+        let m = rect(1050.0, 440.0, 1270.0, 660.0);
+        let p = list_position(m, work, outer);
+        assert!(p.y >= 0.0, "上にはみ出した: {p:?}");
+        assert!(
+            p.y + outer.y <= 672.0,
+            "タスクバーに隠れる: {p:?} {outer:?}"
+        );
+        assert!(p.x + outer.x <= 1280.0);
     }
 }

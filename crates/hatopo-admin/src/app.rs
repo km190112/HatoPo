@@ -12,7 +12,7 @@ use hatopo_core::{
     Archived, Away, CloseReason, Directory, Error, Extension, ImportResult, Kind, Location,
     Locations, Loft, MASCOT_SCALES, MAX_HEARTBEAT_MINUTES, MAX_POLL_SECONDS, MAX_REMIND_MINUTES,
     MIN_HEARTBEAT_MINUTES, MIN_POLL_SECONDS, Member, Notice, Origin, Rule, RuleKind, Settings,
-    Target, board, import_members_csv, merge_members, unregistered,
+    Target, board, export_members_csv, import_members_csv, merge_members, unregistered,
 };
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -440,7 +440,7 @@ impl AdminApp {
                 let p = PathBuf::from(self.loft_input.trim());
                 self.change_loft(p);
             }
-            if ui.button("参照…").clicked()
+            if ui.button("参照").clicked()
                 && let Some(p) = rfd::FileDialog::new()
                     .set_title("鳩の巣 (HatoLoft) のフォルダを選ぶ")
                     .pick_folder()
@@ -777,7 +777,7 @@ impl AdminApp {
                 if ui.button("やめる").clicked() {
                     self.confirm_delete = false;
                 }
-            } else if ui.button("削除…").clicked() {
+            } else if ui.button("削除").clicked() {
                 self.confirm_delete = true;
             }
         });
@@ -1681,6 +1681,11 @@ impl AdminApp {
         } else {
             ("端末", "コンピューター名", "最後のユーザー")
         };
+        let fourth_label = if kind == Kind::User {
+            "連絡先"
+        } else {
+            "場所"
+        };
         if let Some(e) = self.data.directory_error.clone() {
             ui.colored_label(
                 BAD,
@@ -1712,13 +1717,17 @@ impl AdminApp {
             );
         });
         ui.horizontal_wrapped(|ui| {
-            if ui.button(format!("CSV から{title}を取り込む…")).clicked() {
+            if ui.button(format!("CSV から{title}を取り込む")).clicked() {
                 self.import_members_from_csv(kind, id_label);
+            }
+            if ui.button("CSV に書き出す").clicked() {
+                self.export_members_to_csv(kind, title);
             }
             ui.label(
                 RichText::new(format!(
-                    "{id_label},名前,メモ の順に入れた CSV (UTF-8 または Shift-JIS) を選びます。\
-1 行目が見出しなら自動で読み飛ばします。既に名簿にある{id_label}は上書きされます。"
+                    "{id_label},名前,メモ,{fourth_label} の順の CSV (UTF-8 または Shift-JIS)。\
+1 行目が見出しなら読み飛ばします。既に名簿にある{id_label}は上書きされます。\
+書き出した CSV を直してそのまま取り込めます ({fourth_label}の列が無い CSV なら{fourth_label}は今のまま)。"
                 ))
                 .small()
                 .color(MUTED),
@@ -1767,6 +1776,7 @@ impl AdminApp {
                 .column(Column::initial(110.0).at_least(80.0))
                 .column(Column::exact(56.0))
                 .column(Column::exact(52.0))
+                .column(Column::initial(120.0).at_least(70.0))
                 .column(Column::remainder().at_least(80.0))
                 .header(24.0, |mut h| {
                     for c in [
@@ -1777,6 +1787,7 @@ impl AdminApp {
                         other_label,
                         "版",
                         "未完了",
+                        fourth_label,
                         "メモ",
                     ] {
                         h.col(|ui| {
@@ -1838,6 +1849,13 @@ impl AdminApp {
                             });
                             row.col(|ui| {
                                 ui.label(r.pending.to_string());
+                            });
+                            row.col(|ui| {
+                                if kind == Kind::User {
+                                    ui.label(&r.member.phone);
+                                } else {
+                                    ui.label(place_label(&self.data.locations, &r.member.location));
+                                }
                             });
                             row.col(|ui| {
                                 ui.label(&r.member.note);
@@ -1966,7 +1984,7 @@ impl AdminApp {
                         {
                             delete = true;
                         }
-                    } else if ui.button("名簿から外す…").clicked() {
+                    } else if ui.button("名簿から外す").clicked() {
                         e.confirm_delete = true;
                     }
                 }
@@ -2011,6 +2029,41 @@ impl AdminApp {
         }
     }
 
+    /// 名簿 (ユーザーか端末) を取り込みと同じ列順の CSV に書き出す。
+    fn export_members_to_csv(&mut self, kind: Kind, title: &str) {
+        let list = if kind == Kind::Device {
+            &self.data.directory.devices
+        } else {
+            &self.data.directory.users
+        };
+        let locs = &self.data.locations;
+        let bytes = export_members_csv(list, kind, |id| place_label(locs, id));
+        let count = list.len();
+        let Some(path) = rfd::FileDialog::new()
+            .set_title(format!("{title}の名簿を CSV に書き出す"))
+            .add_filter("CSV", &["csv"])
+            .set_file_name(format!(
+                "HatoPo-{}-{}.csv",
+                if kind == Kind::Device {
+                    "devices"
+                } else {
+                    "users"
+                },
+                now().format("%Y%m%d")
+            ))
+            .save_file()
+        else {
+            return;
+        };
+        match std::fs::write(&path, bytes) {
+            Ok(()) => self.ok(format!(
+                "{title} {count} 件を書き出しました: {}",
+                path.display()
+            )),
+            Err(e) => self.fail(format!("CSV ({}) に書けません: {e}", path.display())),
+        }
+    }
+
     fn import_members_from_csv(&mut self, kind: Kind, id_label: &str) {
         let Some(path) = rfd::FileDialog::new()
             .set_title(format!("{id_label}・名前・メモの順の CSV を選ぶ"))
@@ -2026,7 +2079,11 @@ impl AdminApp {
                 return;
             }
         };
-        let result = import_members_csv(&bytes);
+        let mut result = import_members_csv(&bytes, kind);
+        if kind == Kind::Device {
+            let locs = &self.data.locations;
+            result.resolve_places(|t| find_place(locs, t));
+        }
 
         let mut dir: Directory = self.data.directory.clone();
         let list = if kind == Kind::Device {
@@ -2034,7 +2091,7 @@ impl AdminApp {
         } else {
             &mut dir.users
         };
-        let (added, updated) = merge_members(list, &result.members);
+        let (added, updated) = merge_members(list, &result.members, result.has_fourth_column);
 
         if added == 0 && updated == 0 {
             if result.errors.is_empty() {
@@ -2806,7 +2863,7 @@ impl AdminApp {
                     {
                         delete = true;
                     }
-                } else if ui.button("場所を消す…").clicked() {
+                } else if ui.button("場所を消す").clicked() {
                     e.confirm_delete = true;
                 }
             }
@@ -2886,9 +2943,49 @@ fn init_loft(root: &std::path::Path, settings: &Settings) -> Result<(), String> 
     Ok(())
 }
 
+/// 場所の ID を名前にする (消えた場所は ID のまま)。
+fn place_label(locs: &Locations, id: &str) -> String {
+    locs.locations
+        .iter()
+        .find(|l| l.id == id)
+        .map(|l| l.name.clone())
+        .unwrap_or_else(|| id.to_string())
+}
+
+/// CSV の「場所」(名前か ID) を場所の ID にする。名前は前後の空白を無視して完全一致。
+fn find_place(locs: &Locations, text: &str) -> Option<String> {
+    let t = text.trim();
+    locs.locations
+        .iter()
+        .find(|l| l.id == t)
+        .or_else(|| locs.locations.iter().find(|l| l.name.trim() == t))
+        .map(|l| l.id.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn place_in_csv_matches_by_id_or_name_and_shows_name() {
+        let locs = Locations {
+            locations: vec![Location {
+                id: "loc-1".into(),
+                name: "2F 加工場".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(find_place(&locs, " 2F 加工場 ").as_deref(), Some("loc-1"));
+        assert_eq!(find_place(&locs, "loc-1").as_deref(), Some("loc-1"));
+        assert_eq!(find_place(&locs, "3F"), None);
+        assert_eq!(place_label(&locs, "loc-1"), "2F 加工場");
+        assert_eq!(
+            place_label(&locs, "loc-9"),
+            "loc-9",
+            "消えた場所は ID のまま"
+        );
+    }
 
     #[test]
     fn relay_message_names_person_notice_and_place() {

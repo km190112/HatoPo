@@ -19,6 +19,8 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIc
 /// 100% のときのマスコットの窓の大きさ
 pub const MASCOT_SIZE: [f32; 2] = [220.0, 210.0];
 const LIST_SIZE: [f32; 2] = [560.0, 640.0];
+/// 一覧の窓のタイトルバーと枠 (見えない縁を含む) の分。位置は外形、大きさは中身で指定するため
+const LIST_FRAME: [f32; 2] = [16.0, 48.0];
 /// 画面の構成が変わってから、マスコットを定位置へ戻すまで待つ時間 (Windows が窓を動かし終えるのを待つ)
 const SETTLE: Duration = Duration::from_millis(1500);
 /// exe に埋め込んである絵の名前 (鳩の巣に無くても選べる)
@@ -1534,8 +1536,9 @@ fn list_geometry(ctx: &egui::Context, hidden: bool, scale_pct: u32) -> (Pos2, Ve
                 .unwrap_or(Vec2::new(1366.0, 768.0));
             Rect::from_min_size(Pos2::ZERO, m)
         });
-    let size = place::list_size(work, Vec2::new(LIST_SIZE[0], LIST_SIZE[1]));
-    (place::list_position(mascot, work, size), size)
+    let frame = Vec2::new(LIST_FRAME[0], LIST_FRAME[1]);
+    let size = place::list_size(work, Vec2::new(LIST_SIZE[0], LIST_SIZE[1]), frame);
+    (place::list_position(mascot, work, size + frame), size)
 }
 
 /// 選べるキャラクター: 鳩の巣にあるもの + 同梱の絵 + 今選んでいるもの (鳩の巣から消えていても外さない)。

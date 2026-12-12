@@ -18,7 +18,8 @@ mod status;
 mod when;
 
 pub use directory::{
-    DIRECTORY_FILE, Directory, ImportError, ImportResult, Member, import_members_csv, merge_members,
+    DIRECTORY_FILE, Directory, ImportError, ImportResult, Member, export_members_csv,
+    import_members_csv, merge_members,
 };
 pub use error::Error;
 pub use location::{

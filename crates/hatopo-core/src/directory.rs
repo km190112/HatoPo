@@ -161,6 +161,37 @@ impl fmt::Display for ImportError {
 pub struct ImportResult {
     pub members: Vec<Member>,
     pub errors: Vec<ImportError>,
+    /// 4 列目 (ユーザーは連絡先、端末は場所) がある CSV か。無ければ取り込みで既存の値を保つ
+    pub has_fourth_column: bool,
+    /// `members` の各行の CSV 上の行番号 (`members` と同じ並び)
+    pub lines: Vec<usize>,
+}
+
+impl ImportResult {
+    /// 端末の 4 列目 (場所の名前か ID) を `find` で場所の ID に直す。空は固定なし。
+    /// 見つからない行は取り込まずエラーに移す。
+    pub fn resolve_places(&mut self, find: impl Fn(&str) -> Option<String>) {
+        let members = std::mem::take(&mut self.members);
+        let lines = std::mem::take(&mut self.lines);
+        for (mut m, line) in members.into_iter().zip(lines) {
+            if !m.location.is_empty() {
+                match find(&m.location) {
+                    Some(id) => m.location = id,
+                    None => {
+                        self.errors.push(ImportError {
+                            line,
+                            raw: format!("{},{},{},{}", m.id, m.name, m.note, m.location),
+                            detail: format!("場所「{}」は登録されていません", m.location),
+                        });
+                        continue;
+                    }
+                }
+            }
+            self.members.push(m);
+            self.lines.push(line);
+        }
+        self.errors.sort_by_key(|e| e.line);
+    }
 }
 
 /// UTF-8 (BOM 可) / Shift-JIS (CP932) を自動判定してテキストに戻す。
@@ -174,9 +205,10 @@ pub fn decode_csv_bytes(bytes: &[u8]) -> String {
     encoding_rs::SHIFT_JIS.decode(bytes).0.into_owned()
 }
 
-/// CSV (`ログオン名,名前,メモ` 列順) を読む。見出し行は自動で読み飛ばし、
+/// CSV (`ログオン名,名前,メモ[,4 列目]` 列順) を読む。見出し行は自動で読み飛ばし、
 /// 1 行ごとに ID を検査する。不正な行は取り込まずエラーに積み、有効な行だけ返す。
-pub fn import_members_csv(bytes: &[u8]) -> ImportResult {
+/// 4 列目はユーザーなら連絡先 (`phone`)、端末なら場所 (`location`。名前か ID のまま入れ、管理画面が ID に直す)。
+pub fn import_members_csv(bytes: &[u8], kind: Kind) -> ImportResult {
     let text = decode_csv_bytes(bytes);
     let mut rdr = csv::ReaderBuilder::new()
         .has_headers(false)
@@ -197,22 +229,35 @@ pub fn import_members_csv(bytes: &[u8]) -> ImportResult {
                 continue;
             }
         };
+        if rec.len() >= 4 {
+            result.has_fourth_column = true;
+        }
         if i == 0 && is_header_row(&rec) {
             continue;
         }
         let id_raw = rec.get(0).unwrap_or("").trim();
         let name = rec.get(1).unwrap_or("").trim().to_string();
         let note = rec.get(2).unwrap_or("").trim().to_string();
-        if id_raw.is_empty() && name.is_empty() && note.is_empty() {
+        let fourth = rec.get(3).unwrap_or("").trim().to_string();
+        if id_raw.is_empty() && name.is_empty() && note.is_empty() && fourth.is_empty() {
             continue;
         }
         match normalize_name(id_raw) {
-            Ok(id) => result.members.push(Member {
-                id,
-                name,
-                note,
-                ..Default::default()
-            }),
+            Ok(id) => {
+                let mut m = Member {
+                    id,
+                    name,
+                    note,
+                    ..Default::default()
+                };
+                if kind == Kind::Device {
+                    m.location = fourth;
+                } else {
+                    m.phone = fourth;
+                }
+                result.members.push(m);
+                result.lines.push(line);
+            }
             Err(e) => result.errors.push(ImportError {
                 line,
                 raw: rec.iter().collect::<Vec<_>>().join(","),
@@ -223,6 +268,39 @@ pub fn import_members_csv(bytes: &[u8]) -> ImportResult {
     result
 }
 
+/// 名簿を CSV に書き出す (取り込みと同じ列順で、そのまま直して取り込み直せる)。
+/// Excel で化けないよう UTF-8 の BOM 付き・CRLF。4 列目は、ユーザーは連絡先、端末は場所
+/// (`place_name` で場所の ID を人の読める名前に直す)。
+pub fn export_members_csv(
+    list: &[Member],
+    kind: Kind,
+    place_name: impl Fn(&str) -> String,
+) -> Vec<u8> {
+    let header: [&str; 4] = if kind == Kind::Device {
+        ["コンピューター名", "名前", "メモ", "場所"]
+    } else {
+        ["ログオン名", "名前", "メモ", "連絡先"]
+    };
+    let mut w = csv::WriterBuilder::new()
+        .terminator(csv::Terminator::CRLF)
+        .from_writer(b"\xEF\xBB\xBF".to_vec());
+    // Vec への書き込みは失敗しない
+    let _ = w.write_record(header);
+    for m in list {
+        let fourth = if kind == Kind::Device {
+            if m.location.is_empty() {
+                String::new()
+            } else {
+                place_name(&m.location)
+            }
+        } else {
+            m.phone.clone()
+        };
+        let _ = w.write_record([m.id.as_str(), &m.name, &m.note, &fourth]);
+    }
+    w.into_inner().unwrap_or_default()
+}
+
 fn is_header_row(rec: &csv::StringRecord) -> bool {
     let first = rec.get(0).unwrap_or("").trim();
     HEADER_WORDS.iter().any(|w| first.eq_ignore_ascii_case(w))
@@ -230,8 +308,13 @@ fn is_header_row(rec: &csv::StringRecord) -> bool {
 
 /// CSV から取り込んだ行を既存の名簿にマージする。ID が一致する行は上書き (新しい名前・メモに変える)、
 /// 無ければ追加する。戻り値は `(新規件数, 上書き件数)`。
-/// CSV に無い列 (端末の固定の場所・個人の連絡先) は既存の値を保つ。
-pub fn merge_members(list: &mut Vec<Member>, imported: &[Member]) -> (usize, usize) {
+/// `fourth_column` が false (3 列の CSV) なら、CSV に無い列 (端末の固定の場所・個人の連絡先) は既存の値を保つ。
+/// true なら 4 列目の値 (空なら消す) に置き換える。
+pub fn merge_members(
+    list: &mut Vec<Member>,
+    imported: &[Member],
+    fourth_column: bool,
+) -> (usize, usize) {
     let mut added = 0;
     let mut updated = 0;
     for m in imported {
@@ -239,8 +322,10 @@ pub fn merge_members(list: &mut Vec<Member>, imported: &[Member]) -> (usize, usi
             let location = std::mem::take(&mut existing.location);
             let phone = std::mem::take(&mut existing.phone);
             *existing = m.clone();
-            existing.location = location;
-            existing.phone = phone;
+            if !fourth_column {
+                existing.location = location;
+                existing.phone = phone;
+            }
             updated += 1;
         } else {
             list.push(m.clone());
@@ -284,7 +369,7 @@ mod tests {
             location: "loc-1".into(),
             ..member("pc-1", "旧名", "")
         }];
-        merge_members(&mut list, &[member("pc-1", "新名", "")]);
+        merge_members(&mut list, &[member("pc-1", "新名", "")], false);
         assert_eq!(
             (list[0].name.as_str(), list[0].location.as_str()),
             ("新名", "loc-1")
@@ -293,7 +378,7 @@ mod tests {
             phone: "PHS 4321".into(),
             ..member("taro", "旧名", "")
         }];
-        merge_members(&mut users, &[member("taro", "山田 太郎", "")]);
+        merge_members(&mut users, &[member("taro", "山田 太郎", "")], false);
         assert_eq!(users[0].phone, "PHS 4321", "CSV に無い連絡先は保つ");
         let dir = Directory {
             users,
@@ -439,7 +524,7 @@ mod tests {
     #[test]
     fn header_row_is_skipped() {
         let csv = "ログオン名,名前,メモ\ntaro,山田太郎,組立";
-        let r = import_members_csv(csv.as_bytes());
+        let r = import_members_csv(csv.as_bytes(), Kind::User);
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         assert_eq!(r.members, vec![member("taro", "山田太郎", "組立")]);
     }
@@ -447,7 +532,7 @@ mod tests {
     #[test]
     fn non_header_first_row_is_treated_as_data() {
         let csv = "taro,山田太郎,組立\njiro,鈴木次郎,";
-        let r = import_members_csv(csv.as_bytes());
+        let r = import_members_csv(csv.as_bytes(), Kind::User);
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         assert_eq!(
             r.members,
@@ -461,7 +546,7 @@ mod tests {
     #[test]
     fn note_column_is_optional() {
         let csv = "ログオン名,名前,メモ\ntaro,山田太郎";
-        let r = import_members_csv(csv.as_bytes());
+        let r = import_members_csv(csv.as_bytes(), Kind::User);
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         assert_eq!(r.members, vec![member("taro", "山田太郎", "")]);
     }
@@ -469,7 +554,7 @@ mod tests {
     #[test]
     fn blank_lines_are_silently_skipped() {
         let csv = "ログオン名,名前,メモ\ntaro,山田太郎,\n\njiro,鈴木次郎,";
-        let r = import_members_csv(csv.as_bytes());
+        let r = import_members_csv(csv.as_bytes(), Kind::User);
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         assert_eq!(r.members.len(), 2);
     }
@@ -477,7 +562,7 @@ mod tests {
     #[test]
     fn invalid_id_row_is_skipped_and_reported_with_line_number() {
         let csv = "ログオン名,名前,メモ\ntaro,山田太郎,\na/b,不正,\njiro,鈴木次郎,";
-        let r = import_members_csv(csv.as_bytes());
+        let r = import_members_csv(csv.as_bytes(), Kind::User);
         assert_eq!(
             r.members,
             vec![
@@ -492,7 +577,7 @@ mod tests {
     #[test]
     fn all_rows_invalid_leaves_members_empty() {
         let csv = "ログオン名,名前,メモ\na/b,不正1,\nc:d,不正2,";
-        let r = import_members_csv(csv.as_bytes());
+        let r = import_members_csv(csv.as_bytes(), Kind::User);
         assert!(r.members.is_empty());
         assert_eq!(r.errors.len(), 2);
     }
@@ -501,7 +586,7 @@ mod tests {
     fn merge_adds_new_and_overwrites_existing() {
         let mut list = vec![member("taro", "旧名", "旧メモ")];
         let imported = vec![member("taro", "新名", "新メモ"), member("jiro", "次郎", "")];
-        let (added, updated) = merge_members(&mut list, &imported);
+        let (added, updated) = merge_members(&mut list, &imported, false);
         assert_eq!((added, updated), (1, 1));
         assert_eq!(list.len(), 2);
         assert_eq!(
@@ -514,7 +599,109 @@ mod tests {
     fn merge_duplicate_id_within_import_last_one_wins() {
         let mut list = Vec::new();
         let imported = vec![member("taro", "1回目", ""), member("taro", "2回目", "")];
-        merge_members(&mut list, &imported);
+        merge_members(&mut list, &imported, false);
         assert_eq!(list, vec![member("taro", "2回目", "")]);
+    }
+
+    /// 2026-12 Ken 依頼: 名簿をまとめて書き出し、直して取り込み直す
+    #[test]
+    fn exported_users_csv_round_trips_with_phone() {
+        let users = vec![
+            Member {
+                phone: "PHS 1234".into(),
+                ..member("taro", "山田 太郎", "組立, 2 班")
+            },
+            member("jiro", "鈴木 次郎", ""),
+        ];
+        let bytes = export_members_csv(&users, Kind::User, |s| s.to_string());
+        assert!(bytes.starts_with(b"\xEF\xBB\xBF"), "Excel 用の BOM");
+        let text = String::from_utf8(bytes[3..].to_vec()).unwrap();
+        assert!(
+            text.starts_with("ログオン名,名前,メモ,連絡先\r\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"組立, 2 班\""),
+            "カンマを含む値は囲む: {text}"
+        );
+        let r = import_members_csv(&bytes, Kind::User);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert!(r.has_fourth_column);
+        assert_eq!(r.members, users);
+    }
+
+    #[test]
+    fn exported_devices_csv_writes_place_name_and_reads_it_back_raw() {
+        let devices = vec![
+            Member {
+                location: "loc-1".into(),
+                ..member("pc-0123", "受付", "")
+            },
+            member("pc-0124", "", ""),
+        ];
+        let bytes = export_members_csv(&devices, Kind::Device, |id| {
+            if id == "loc-1" {
+                "2F 加工場".into()
+            } else {
+                id.into()
+            }
+        });
+        let text = String::from_utf8(bytes[3..].to_vec()).unwrap();
+        assert_eq!(
+            text,
+            "コンピューター名,名前,メモ,場所\r\npc-0123,受付,,2F 加工場\r\npc-0124,,,\r\n"
+        );
+        let r = import_members_csv(&bytes, Kind::Device);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(r.members[0].location, "2F 加工場", "ID への変換は管理画面");
+        assert_eq!(r.members[0].phone, "");
+    }
+
+    #[test]
+    fn fourth_column_replaces_phone_but_three_columns_keep_it() {
+        let base = || {
+            vec![Member {
+                phone: "PHS 4321".into(),
+                ..member("taro", "旧名", "")
+            }]
+        };
+        let three = import_members_csv("taro,山田 太郎,".as_bytes(), Kind::User);
+        assert!(!three.has_fourth_column);
+        let mut list = base();
+        merge_members(&mut list, &three.members, three.has_fourth_column);
+        assert_eq!(list[0].phone, "PHS 4321");
+
+        let four = import_members_csv(
+            "ログオン名,名前,メモ,連絡先\ntaro,山田 太郎,,\n".as_bytes(),
+            Kind::User,
+        );
+        assert!(four.has_fourth_column);
+        let mut list = base();
+        merge_members(&mut list, &four.members, four.has_fourth_column);
+        assert_eq!(list[0].phone, "", "4 列目を空にしたら消す");
+        assert_eq!(list[0].name, "山田 太郎");
+    }
+
+    #[test]
+    fn unknown_place_in_device_csv_is_reported_with_its_line() {
+        let csv = "PC名,名前,メモ,場所\npc-1,,,2F 加工場\npc-2,,,3F\npc-3,,,loc-1\npc-4,,,";
+        let mut r = import_members_csv(csv.as_bytes(), Kind::Device);
+        r.resolve_places(|t| match t {
+            "2F 加工場" | "loc-1" => Some("loc-1".to_string()),
+            _ => None,
+        });
+        let got: Vec<_> = r
+            .members
+            .iter()
+            .map(|m| (m.id.as_str(), m.location.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![("pc-1", "loc-1"), ("pc-3", "loc-1"), ("pc-4", "")]
+        );
+        assert_eq!(r.lines, vec![2, 4, 5]);
+        assert_eq!(r.errors.len(), 1);
+        assert_eq!(r.errors[0].line, 3);
+        assert!(r.errors[0].detail.contains("3F"));
     }
 }
