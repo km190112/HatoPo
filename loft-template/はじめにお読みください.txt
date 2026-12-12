@@ -13,6 +13,7 @@
     settings.json      … キャラクター・確認の間隔・催促の間隔 (管理画面で変える)
     character_icon\    … キャラクターの絵
     autostart\         … 自動起動を登録するスクリプト (自動起動を登録.bat)
+    manual\index.html  … 利用者向けの使い方マニュアル (ブラウザで開く。利用者に場所を伝えてください)
   vba\HatoPo.bas       … Excel にインポートするモジュール
 
 ■ 管理者がすること (最初の 1 回)
@@ -26,6 +27,7 @@
      settings.json・directory.json・locations.json は手で編集しない (管理画面は書く前に値を確かめる)
 
 ■ 利用者がすること (1 人 1 回)
+  0. 使い方は共有フォルダの manual\index.html を開くと画面付きで読めます
   1. 共有フォルダの HatoPo.exe をダブルクリックする
   2. 「HatoPo を導入しました」と出たら OK を押す
      → 自分の PC にコピーされます
