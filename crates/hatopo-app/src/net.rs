@@ -51,6 +51,16 @@ pub fn others(adapters: &[Adapter], picked: Option<&Adapter>) -> Vec<String> {
         .collect()
 }
 
+/// 判定に使わなかったアダプタの IPv4 (`100.68.44.30/32`)。VPN のルールで在宅を見分けるのに使う。
+pub fn other_ipv4(adapters: &[Adapter], picked: Option<&Adapter>) -> Vec<String> {
+    adapters
+        .iter()
+        .filter(|a| a.up && a.if_type != IF_TYPE_SOFTWARE_LOOPBACK)
+        .filter(|a| Some(*a) != picked)
+        .filter_map(|a| a.ipv4.map(|(ip, len)| format!("{ip}/{len}")))
+        .collect()
+}
+
 /// Wi-Fi の様子。
 #[derive(Clone, Debug, PartialEq)]
 pub enum Wifi {
@@ -73,6 +83,7 @@ pub fn observe() -> Observation {
         o.ipv4 = a.ipv4.map(|(ip, len)| format!("{ip}/{len}"));
     }
     o.others = others(&adapters, picked);
+    o.other_ipv4 = other_ipv4(&adapters, picked);
     match wifi() {
         Wifi::Connected { bssid, ssid } => {
             o.bssid = normalize_mac(&bssid);
@@ -318,6 +329,7 @@ mod tests {
             others(&list, pick(&list)),
             ["Example VPN Adapter 10.20.0.5/24 gw -"]
         );
+        assert_eq!(other_ipv4(&list, pick(&list)), ["10.20.0.5/24"]);
     }
 
     /// 実機で取れること (値は環境次第なので、落ちないことと形だけ確かめる)。

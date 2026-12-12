@@ -25,7 +25,8 @@ pub use error::Error;
 pub use location::{
     Away, Board, Card, Extension, LOCATIONS_FILE, Location, Locations, Observation, Person, Rule,
     RuleKind, Unmatched, Whereabouts, WifiState, board, nearby, next_whereabouts, normalize_mac,
-    normalize_rule, read_all_whereabouts, resolve, subnet_of, unregistered, write_whereabouts,
+    normalize_rule, read_all_whereabouts, resolve, subnet_of, suggest_vpn_range, unregistered,
+    write_whereabouts,
 };
 pub use loft::{Broken, Filter, Inbox, Loft};
 pub use model::{
