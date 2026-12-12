@@ -235,10 +235,11 @@ pub fn import_members_csv(bytes: &[u8], kind: Kind) -> ImportResult {
         if i == 0 && is_header_row(&rec) {
             continue;
         }
-        let id_raw = rec.get(0).unwrap_or("").trim();
-        let name = rec.get(1).unwrap_or("").trim().to_string();
-        let note = rec.get(2).unwrap_or("").trim().to_string();
-        let fourth = rec.get(3).unwrap_or("").trim().to_string();
+        let field = |n: usize| unquote_excel(rec.get(n).unwrap_or("").trim()).trim();
+        let id_raw = field(0);
+        let name = field(1).to_string();
+        let note = field(2).to_string();
+        let fourth = field(3).to_string();
         if id_raw.is_empty() && name.is_empty() && note.is_empty() && fourth.is_empty() {
             continue;
         }
@@ -296,9 +297,35 @@ pub fn export_members_csv(
         } else {
             m.phone.clone()
         };
-        let _ = w.write_record([m.id.as_str(), &m.name, &m.note, &fourth]);
+        let _ = w.write_record([
+            excel_safe(&m.id),
+            excel_safe(&m.name),
+            excel_safe(&m.note),
+            excel_safe(&fourth),
+        ]);
     }
     w.into_inner().unwrap_or_default()
+}
+
+/// Excel が数式として読む先頭の文字。
+const FORMULA_START: &[char] = &['=', '+', '-', '@', '\t', '\r'];
+
+/// 書き出す値が数式として動かないよう、数式に見える値の頭に `'` を付ける (CSV 注入の対策)。
+/// 取り込みでは `unquote_excel` で外すので、往復しても値は変わらない。
+fn excel_safe(v: &str) -> String {
+    if v.starts_with(FORMULA_START) {
+        format!("'{v}")
+    } else {
+        v.to_string()
+    }
+}
+
+/// `excel_safe` が付けた `'` を外す (`'` の次が数式の頭の文字のときだけ)。
+fn unquote_excel(v: &str) -> &str {
+    match v.strip_prefix('\'') {
+        Some(rest) if rest.starts_with(FORMULA_START) => rest,
+        _ => v,
+    }
 }
 
 fn is_header_row(rec: &csv::StringRecord) -> bool {
@@ -703,5 +730,26 @@ mod tests {
         assert_eq!(r.errors.len(), 1);
         assert_eq!(r.errors[0].line, 3);
         assert!(r.errors[0].detail.contains("3F"));
+    }
+
+    /// 自動の安全確認の指摘 (2026-12): 書き出した CSV を Excel で開くと `=` で始まる値が数式になる
+    #[test]
+    fn exported_values_that_look_like_formulas_are_neutralized_and_round_trip() {
+        let users = vec![Member {
+            phone: "+81 90-0000-0000".into(),
+            ..member("taro", "=HYPERLINK(\"http://x\")", "-1")
+        }];
+        let bytes = export_members_csv(&users, Kind::User, |s| s.to_string());
+        let text = String::from_utf8(bytes[3..].to_vec()).unwrap();
+        let row = text.lines().nth(1).unwrap();
+        assert!(row.contains("\"'=HYPERLINK(\"\"http://x\"\")\""), "{row}");
+        assert!(row.contains(",'-1,"), "{row}");
+        assert!(row.ends_with(",'+81 90-0000-0000"), "{row}");
+        let r = import_members_csv(&bytes, Kind::User);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(r.members, users, "取り込むと元の値に戻る");
+        // 数式の頭でない ' は人が書いた値なので残す
+        let r = import_members_csv("taro,'山田,".as_bytes(), Kind::User);
+        assert_eq!(r.members[0].name, "'山田");
     }
 }
