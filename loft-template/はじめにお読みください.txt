@@ -19,11 +19,11 @@
   1. HatoLoft フォルダを共有フォルダに置く (例: \\server\HatoLoft)
      利用者全員が読み書きできるようにする
   2. 次のものは、管理者だけが書き換えられるようにする (手順は README)
-       HatoPo.exe / HatoPoAdmin.exe / hatopo.dll / hatopo-cli.exe / settings.json / directory.json / autostart\
+       HatoPo.exe / HatoPoAdmin.exe / hatopo.dll / hatopo-cli.exe / settings.json / directory.json / locations.json / autostart\
      (各 PC は共有の HatoPo.exe が変わると自動で入れ替えて起動するため、
       誰でも書けると全員の PC で任意のプログラムが動いてしまう)
   3. HatoPoAdmin.exe を開き、［設定］で確認の間隔などを決め、［ユーザー］［端末］で名簿を作る
-     settings.json と directory.json は手で編集しない (管理画面は書く前に値を確かめる)
+     settings.json・directory.json・locations.json は手で編集しない (管理画面は書く前に値を確かめる)
 
 ■ 利用者がすること (1 人 1 回)
   1. 共有フォルダの HatoPo.exe をダブルクリックする
@@ -51,6 +51,14 @@
   通知ごとに「HatoPo の通知画面に [完了] を出す」かを選べます。全員宛てで出した場合は、
   押した人の画面だけ消え、ほかの人には残ります。
   ［ユーザー］［端末］には最終アクセス・最後に完了した日・動いている HatoPo の版が出ます。
+
+■ 場所と内線 (居場所)
+  管理画面の［設定］で「場所と内線」を入れると、HatoPo の一覧に［場所と内線］が出て、
+  場所ごとの内線番号と、いまそこで HatoPo を使っている人が全員に見えます (通知に気づかない人へ取り次ぐため)。
+  各 PC はネットワーク (ゲートウェイ・IP・Wi-Fi) を status\where\ に書きます。今いる場所だけを残し、履歴は残しません。
+  居場所を集めるので、使う前に利用者へ知らせてください。場所と内線の登録は管理画面の［場所と内線］で行います。
+  在宅 (VPN)・外出・会議・休みは、利用者がトレイの「今日の居場所」で選びます (時間か日付で自動で外れます)。
+  名簿に連絡先 (PHS・携帯) を書くと名前の横に出ます。未読の人には管理画面から［取り次ぎを頼む］を送れます。
 
 キャラクターを増やす (AI で作るプロンプト付き): キャラクター画像の作り方.md
 詳しい使い方: https://github.com/km190112/HatoPo

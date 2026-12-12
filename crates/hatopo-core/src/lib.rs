@@ -9,6 +9,7 @@
 mod directory;
 mod error;
 mod id;
+mod location;
 mod loft;
 mod model;
 mod read;
@@ -20,12 +21,18 @@ pub use directory::{
     DIRECTORY_FILE, Directory, ImportError, ImportResult, Member, import_members_csv, merge_members,
 };
 pub use error::Error;
+pub use location::{
+    Away, Board, Card, Extension, LOCATIONS_FILE, Location, Locations, Observation, Person, Rule,
+    RuleKind, Unmatched, Whereabouts, WifiState, board, nearby, next_whereabouts, normalize_mac,
+    normalize_rule, read_all_whereabouts, resolve, subnet_of, unregistered, write_whereabouts,
+};
 pub use loft::{Broken, Filter, Inbox, Loft};
 pub use model::{
     Archived, CloseReason, Closed, Kind, NewNotice, Notice, NoticeEdit, Origin, ReadMark, Target,
 };
 pub use settings::{
-    MASCOT_SCALES, MAX_POLL_SECONDS, MAX_REMIND_MINUTES, MIN_POLL_SECONDS, Settings,
+    MASCOT_SCALES, MAX_HEARTBEAT_MINUTES, MAX_POLL_SECONDS, MAX_REMIND_MINUTES,
+    MIN_HEARTBEAT_MINUTES, MIN_POLL_SECONDS, Settings,
 };
 pub use status::{ClientStatus, read_all_status, read_status, touch};
 pub use when::{DayEdge, parse_date, parse_when};

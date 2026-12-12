@@ -2,8 +2,8 @@
 
 use chrono::NaiveDateTime;
 use hatopo_core::{
-    Archived, Broken, ClientStatus, Directory, Filter, Kind, Loft, Member, Notice, ReadMark,
-    Settings, read_all_status,
+    Archived, Broken, ClientStatus, Directory, Filter, Kind, Location, Locations, Loft, Member,
+    Notice, ReadMark, Settings, Whereabouts, read_all_status, read_all_whereabouts, resolve,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -22,6 +22,12 @@ pub struct Data {
     pub reads: HashMap<String, Vec<ReadMark>>,
     /// 出ている通知の組 (group) ごとの、完了・期限切れ・削除で archive へ移った分
     pub group_closed: HashMap<String, Vec<Archived>>,
+    /// 場所と内線 (`locations.json`)
+    pub locations: Locations,
+    /// 場所と内線が壊れていて読めないとき。保存すると消えてしまうので編集を止める
+    pub locations_error: Option<String>,
+    /// 各 PC が報告した居場所 (`status\where\`)
+    pub whereabouts: Vec<Whereabouts>,
     pub error: Option<String>,
 }
 
@@ -44,6 +50,11 @@ impl Data {
             Err(e) => d.directory_error = Some(e.to_string()),
         }
         d.statuses = read_all_status(loft.root()).unwrap_or_default();
+        match Locations::load(loft.root()) {
+            Ok(l) => d.locations = l,
+            Err(e) => d.locations_error = Some(e.to_string()),
+        }
+        d.whereabouts = read_all_whereabouts(loft.root()).unwrap_or_default();
         let (s, w) = Settings::load(loft.root());
         d.settings = s;
         d.settings_warning = w;
@@ -109,6 +120,57 @@ impl Data {
         read_rows(n, readers, &self.directory, &self.statuses)
     }
 
+    /// その人の居場所と近くの内線。HatoPo を終了している・報告が無ければ None。
+    /// 最終確認が古ければ (PC が止まっているかもしれない) その時刻を添える。
+    pub fn where_of_user(&self, user: &str, now: NaiveDateTime) -> Option<String> {
+        let w = self
+            .whereabouts
+            .iter()
+            .find(|w| w.online && w.user.eq_ignore_ascii_case(user))?;
+        let mut s = match (resolve(&self.locations, &self.directory, w), w.net.away) {
+            // 申告 (在宅の場所が未登録の在宅・外出・会議・休み) は、HatoPo の組み込みの欄と同じ名前
+            (None, Some(a)) => match w.net.away_until {
+                Some(u) if u.time() != chrono::NaiveTime::MIN => {
+                    format!("{} ({} まで)", a.label_ja(), u.format("%H:%M"))
+                }
+                _ => a.label_ja().to_string(),
+            },
+            (l, _) => place_text(l),
+        };
+        let phone = self.directory.phone_of(&w.user);
+        if !phone.is_empty() {
+            s.push_str(&format!(" ・ 連絡先 {phone}"));
+        }
+        if w.is_stale(now, self.settings.location_stale_minutes()) {
+            let fmt = if w.observed_at.date() == now.date() {
+                "%H:%M"
+            } else {
+                "%m/%d %H:%M"
+            };
+            s.push_str(&format!(" (最終確認 {})", w.observed_at.format(fmt)));
+        }
+        Some(s)
+    }
+
+    /// その PC の場所。名簿で固定していればそれ、無ければその PC から報告した人の居場所。
+    pub fn where_of_device(&self, host: &str) -> Option<String> {
+        let host = host.trim().to_lowercase();
+        if let Some(l) = self
+            .directory
+            .devices
+            .iter()
+            .find(|m| m.id == host && !m.location.is_empty())
+            .and_then(|m| self.locations.get(&m.location))
+        {
+            return Some(place_text(Some(l)));
+        }
+        let w = self
+            .whereabouts
+            .iter()
+            .find(|w| w.online && w.host.eq_ignore_ascii_case(&host))?;
+        Some(place_text(resolve(&self.locations, &self.directory, w)))
+    }
+
     /// 宛先の表示名 (`taro (山田 太郎)`)。名簿に無ければ ID だけ。
     pub fn label(&self, kind: Kind, id: &str) -> String {
         if kind == Kind::Broadcast {
@@ -119,6 +181,18 @@ impl Data {
             None => id.to_string(),
         }
     }
+}
+
+/// `本館 2F ・ 内線 123 / 124`。場所が分からなければ「場所不明」。
+pub fn place_text(l: Option<&Location>) -> String {
+    let Some(l) = l else {
+        return "場所不明".into();
+    };
+    if l.extensions.is_empty() {
+        return l.name.clone();
+    }
+    let ext: Vec<&str> = l.extensions.iter().map(|e| e.number.as_str()).collect();
+    format!("{} ・ 内線 {}", l.name, ext.join(" / "))
 }
 
 /// 名簿の画面の 1 行。
@@ -321,7 +395,7 @@ pub fn is_older(version: &str, than: &str) -> bool {
 mod tests {
     use super::*;
     use chrono::NaiveDate;
-    use hatopo_core::{Origin, Target};
+    use hatopo_core::{Away, Origin, Target};
 
     fn at(h: u32) -> NaiveDateTime {
         NaiveDate::from_ymd_opt(2026, 10, 23)
@@ -373,12 +447,12 @@ mod tests {
                 Member {
                     id: "hanako".into(),
                     name: "佐藤 花子".into(),
-                    note: String::new(),
+                    ..Default::default()
                 },
                 Member {
                     id: "taro".into(),
                     name: "山田 太郎".into(),
-                    note: String::new(),
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -561,5 +635,108 @@ mod tests {
             },
         ];
         assert_eq!(read_summary(Kind::Broadcast, &rows), "2/3 (完了 1)");
+    }
+
+    #[test]
+    fn where_of_shows_location_and_extensions_for_unread_people() {
+        use hatopo_core::{Extension, Observation, Rule, RuleKind};
+        let loc = |id: &str, name: &str, gw: &str, ext: &[&str]| Location {
+            id: id.into(),
+            name: name.into(),
+            extensions: ext
+                .iter()
+                .map(|n| Extension {
+                    number: (*n).into(),
+                    label: String::new(),
+                })
+                .collect(),
+            rules: vec![Rule {
+                kind: RuleKind::Gateway,
+                value: gw.into(),
+            }],
+            ..Default::default()
+        };
+        let w = |user: &str, host: &str, gw: &str, online: bool| Whereabouts {
+            user: user.into(),
+            host: host.into(),
+            online,
+            net: Observation {
+                gateway: Some(gw.into()),
+                ..Default::default()
+            },
+            since: at(9),
+            observed_at: at(9),
+        };
+        let d = Data {
+            locations: Locations {
+                locations: vec![
+                    loc("loc-1", "本館 2F", "192.168.2.1", &["123", "124"]),
+                    loc("loc-2", "倉庫", "192.168.3.1", &[]),
+                ],
+                ..Default::default()
+            },
+            directory: Directory {
+                devices: vec![Member {
+                    id: "pc-9".into(),
+                    location: "loc-2".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            whereabouts: vec![
+                w("Taro", "pc-1", "192.168.2.1", true),
+                w("jiro", "pc-2", "10.0.0.1", true),
+                w("saburo", "pc-3", "192.168.2.1", false),
+            ],
+            ..Default::default()
+        };
+        let now = at(9) + chrono::Duration::minutes(10);
+        assert_eq!(
+            d.where_of_user("taro", now).as_deref(),
+            Some("本館 2F ・ 内線 123 / 124")
+        );
+        assert_eq!(d.where_of_user("jiro", now).as_deref(), Some("場所不明"));
+        assert_eq!(d.where_of_user("saburo", now), None, "終了した人は出さない");
+        assert_eq!(d.where_of_user("nobody", now), None);
+        assert_eq!(
+            d.where_of_user("taro", at(10)).as_deref(),
+            Some("本館 2F ・ 内線 123 / 124 (最終確認 09:00)"),
+            "30 分以上報告の無い人は最終確認を添える"
+        );
+        let mut d = d;
+        d.whereabouts[0].net.away = Some(Away::Home);
+        assert_eq!(
+            d.where_of_user("taro", now).as_deref(),
+            Some("在宅"),
+            "在宅の申告はネットワークより先。在宅の場所が未登録なら「在宅」"
+        );
+        d.locations.locations[1].home = true;
+        assert_eq!(d.where_of_user("taro", now).as_deref(), Some("倉庫"));
+        d.locations.locations[1].home = false;
+        d.whereabouts[0].net.away = Some(Away::Meeting);
+        d.whereabouts[0].net.away_until = Some(at(11));
+        assert_eq!(
+            d.where_of_user("taro", now).as_deref(),
+            Some("会議中 (11:00 まで)")
+        );
+        d.whereabouts[0].net.away = None;
+        d.directory.users.push(Member {
+            id: "taro".into(),
+            phone: "PHS 4321".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            d.where_of_user("taro", now).as_deref(),
+            Some("本館 2F ・ 内線 123 / 124 ・ 連絡先 PHS 4321")
+        );
+        assert_eq!(
+            d.where_of_device("PC-1").as_deref(),
+            Some("本館 2F ・ 内線 123 / 124")
+        );
+        assert_eq!(
+            d.where_of_device("pc-9").as_deref(),
+            Some("倉庫"),
+            "固定の場所"
+        );
     }
 }

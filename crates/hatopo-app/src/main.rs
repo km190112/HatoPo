@@ -7,13 +7,14 @@
 //! - `HatoPo.exe --loft <鳩の巣>` → 導入も自己更新もせずにその場で常駐 (試験・開発用)
 //!
 //! `--uninstall` で自動起動とトーストの登録を外し、`%LOCALAPPDATA%\HatoPo\` を削除する。
-//! `--show-list` は起動と同時に一覧を開く。
+//! `--show-list` は起動と同時に一覧を開く。`--show-locations` は［場所と内線］を開く (画面の確認用)。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod assets;
 mod boot;
 mod local;
+mod net;
 mod place;
 mod ui;
 mod win;
@@ -29,6 +30,7 @@ struct Args {
     wait_pid: Option<u32>,
     uninstall: bool,
     show_list: bool,
+    show_locations: bool,
 }
 
 fn parse_args() -> Args {
@@ -37,6 +39,7 @@ fn parse_args() -> Args {
         wait_pid: None,
         uninstall: false,
         show_list: false,
+        show_locations: false,
     };
     let mut it = std::env::args_os().skip(1);
     while let Some(x) = it.next() {
@@ -45,6 +48,7 @@ fn parse_args() -> Args {
             "--wait-pid" => a.wait_pid = it.next().and_then(|p| p.to_string_lossy().parse().ok()),
             "--uninstall" => a.uninstall = true,
             "--show-list" => a.show_list = true,
+            "--show-locations" => a.show_locations = true,
             _ => {}
         }
     }
@@ -134,12 +138,24 @@ fn main() {
     let _ = std::fs::write(&icon_png, assets::HERO_PNG);
     let _ = win::register_aumid(worker::AUMID, "HatoPo", &icon_png);
 
-    run(loft, installed_exe, icon_png, args.show_list);
+    run(
+        loft,
+        installed_exe,
+        icon_png,
+        args.show_list,
+        args.show_locations,
+    );
 }
 
 const INSTANCE: &str = "HatoPo.SingleInstance";
 
-fn run(loft: PathBuf, installed_exe: Option<PathBuf>, icon_png: PathBuf, show_list: bool) {
+fn run(
+    loft: PathBuf,
+    installed_exe: Option<PathBuf>,
+    icon_png: PathBuf,
+    show_list: bool,
+    show_locations: bool,
+) {
     let local = local::LocalState::load();
     let start_pos = local.mascot_pos;
     let (settings, _) = Settings::load(&loft);
@@ -153,11 +169,15 @@ fn run(loft: PathBuf, installed_exe: Option<PathBuf>, icon_png: PathBuf, show_li
             ..Default::default()
         },
         local,
+        want_board: false,
     }));
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (ui_tx, ui_rx) = mpsc::channel();
     if show_list {
         let _ = ui_tx.send(worker::UiMsg::OpenList);
+    }
+    if show_locations {
+        let _ = ui_tx.send(worker::UiMsg::OpenLocations);
     }
 
     let mut viewport = eframe::egui::ViewportBuilder::default()
@@ -177,6 +197,7 @@ fn run(loft: PathBuf, installed_exe: Option<PathBuf>, icon_png: PathBuf, show_li
         ..Default::default()
     };
 
+    let loft_root = loft.clone();
     let result = eframe::run_native(
         "HatoPo",
         options,
@@ -205,6 +226,7 @@ fn run(loft: PathBuf, installed_exe: Option<PathBuf>, icon_png: PathBuf, show_li
             )))
         }),
     );
+    worker::mark_offline(&loft_root, &Origin::current());
     if let Err(e) = result {
         win::message_box(&format!("HatoPo の画面を開けませんでした。\n{e}"), true);
     }

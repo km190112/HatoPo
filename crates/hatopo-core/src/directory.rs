@@ -36,6 +36,12 @@ pub struct Member {
     pub name: String,
     #[serde(default)]
     pub note: String,
+    /// 端末 (据え置きの PC) に固定した場所の ID (`locations.json`)。空なら固定しない。ユーザーでは使わない
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub location: String,
+    /// 個人の連絡先 (PHS・携帯など。［場所と内線］で名前の横に出す)。空なら無し。端末では使わない
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub phone: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -102,6 +108,16 @@ impl Directory {
             .filter(|n| !n.is_empty())
     }
 
+    /// ユーザーの個人の連絡先 (PHS・携帯)。無ければ空。
+    pub fn phone_of(&self, user: &str) -> &str {
+        let id = user.trim().to_lowercase();
+        self.users
+            .iter()
+            .find(|m| m.id == id)
+            .map(|m| m.phone.as_str())
+            .unwrap_or("")
+    }
+
     /// ID を小文字にそろえ、空・パスを壊す文字・重複を弾く。並びは ID 順にする。
     pub fn normalize(&mut self) -> Result<()> {
         for (label, list) in [("ユーザー", &mut self.users), ("端末", &mut self.devices)] {
@@ -110,6 +126,8 @@ impl Directory {
                 m.id = normalize_name(&m.id)?;
                 m.name = m.name.trim().to_string();
                 m.note = m.note.trim().to_string();
+                m.location = m.location.trim().to_lowercase();
+                m.phone = m.phone.trim().to_string();
                 if !seen.insert(m.id.clone()) {
                     return Err(Error::Invalid(format!(
                         "{label}「{}」が名簿に 2 回あります。",
@@ -189,7 +207,12 @@ pub fn import_members_csv(bytes: &[u8]) -> ImportResult {
             continue;
         }
         match normalize_name(id_raw) {
-            Ok(id) => result.members.push(Member { id, name, note }),
+            Ok(id) => result.members.push(Member {
+                id,
+                name,
+                note,
+                ..Default::default()
+            }),
             Err(e) => result.errors.push(ImportError {
                 line,
                 raw: rec.iter().collect::<Vec<_>>().join(","),
@@ -207,12 +230,17 @@ fn is_header_row(rec: &csv::StringRecord) -> bool {
 
 /// CSV から取り込んだ行を既存の名簿にマージする。ID が一致する行は上書き (新しい名前・メモに変える)、
 /// 無ければ追加する。戻り値は `(新規件数, 上書き件数)`。
+/// CSV に無い列 (端末の固定の場所・個人の連絡先) は既存の値を保つ。
 pub fn merge_members(list: &mut Vec<Member>, imported: &[Member]) -> (usize, usize) {
     let mut added = 0;
     let mut updated = 0;
     for m in imported {
         if let Some(existing) = list.iter_mut().find(|x| x.id == m.id) {
+            let location = std::mem::take(&mut existing.location);
+            let phone = std::mem::take(&mut existing.phone);
             *existing = m.clone();
+            existing.location = location;
+            existing.phone = phone;
             updated += 1;
         } else {
             list.push(m.clone());
@@ -246,7 +274,44 @@ mod tests {
             id: id.into(),
             name: name.into(),
             note: note.into(),
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn merge_keeps_fixed_location_and_old_json_without_location_loads() {
+        let mut list = vec![Member {
+            location: "loc-1".into(),
+            ..member("pc-1", "旧名", "")
+        }];
+        merge_members(&mut list, &[member("pc-1", "新名", "")]);
+        assert_eq!(
+            (list[0].name.as_str(), list[0].location.as_str()),
+            ("新名", "loc-1")
+        );
+        let mut users = vec![Member {
+            phone: "PHS 4321".into(),
+            ..member("taro", "旧名", "")
+        }];
+        merge_members(&mut users, &[member("taro", "山田 太郎", "")]);
+        assert_eq!(users[0].phone, "PHS 4321", "CSV に無い連絡先は保つ");
+        let dir = Directory {
+            users,
+            ..Default::default()
+        };
+        assert_eq!(dir.phone_of(" TARO "), "PHS 4321");
+        assert_eq!(dir.phone_of("jiro"), "");
+
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join(DIRECTORY_FILE),
+            r#"{"revision":3,"users":[],"devices":[{"id":"pc-1","name":"a","note":""}]}"#,
+        )
+        .unwrap();
+        let dir = Directory::load(d.path()).unwrap();
+        assert_eq!(dir.devices[0].location, "");
+        let text = String::from_utf8(to_json(&dir).unwrap()).unwrap();
+        assert!(!text.contains("location"), "空なら書かない (古い版と互換)");
     }
 
     #[test]

@@ -3,7 +3,10 @@
 
 use crate::local::{LocalState, ReadSync};
 use chrono::{Local, NaiveDateTime};
-use hatopo_core::{CloseReason, Directory, Kind, Loft, Notice, Origin, Settings};
+use hatopo_core::{
+    Board, CloseReason, Directory, Kind, Locations, Loft, Notice, Observation, Origin, Settings,
+    Whereabouts,
+};
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -29,6 +32,10 @@ pub enum UiMsg {
     SetCharacter(Option<String>),
     /// 「HatoPo について」(著作権・ライセンス) を開く
     OpenAbout,
+    /// ［場所と内線］を開く
+    OpenLocations,
+    /// トレイの「今日の居場所」を選んだ (None で外す。分が None ならその日の終わりまで)
+    SetAway(Option<hatopo_core::Away>, Option<i64>),
     Quit,
     /// 共有の exe が新しくなったのでローカルへ入れ替えた。起動し直す
     Restart,
@@ -65,11 +72,17 @@ pub struct Snapshot {
     pub flash: Option<(Flash, Instant)>,
     /// 完了を押して書き込み中の ID
     pub busy: HashSet<String>,
+    /// ［場所と内線］の中身。画面を開いている間だけ読む
+    pub board: Option<Board>,
+    /// ［場所と内線］が読めなかった理由
+    pub board_error: Option<String>,
 }
 
 pub struct Shared {
     pub snap: Snapshot,
     pub local: LocalState,
+    /// ［場所と内線］を開いている (裏方は確認のたびに全員の居場所を読む)
+    pub want_board: bool,
 }
 
 impl Shared {
@@ -94,6 +107,25 @@ fn pending<'a>(
 }
 
 pub type SharedRef = Arc<Mutex<Shared>>;
+
+/// HatoPo を終了するとき、［場所と内線］から自分を外す (online = false)。
+/// ログオフ・スリープでは呼ばれないことがある。画面は報告の途絶えた人を灰色で出して補う。
+pub fn mark_offline(root: &std::path::Path, me: &Origin) {
+    let settings = Settings::load(root).0;
+    if !settings.locations_enabled {
+        return;
+    }
+    if let Some(w) = hatopo_core::next_whereabouts(
+        None,
+        me,
+        &Observation::default(),
+        false,
+        now(),
+        settings.location_heartbeat_minutes,
+    ) {
+        let _ = hatopo_core::write_whereabouts(root, &w);
+    }
+}
 
 fn now() -> NaiveDateTime {
     Local::now().naive_local()
@@ -195,8 +227,13 @@ impl Worker {
     pub fn run(self, rx: Receiver<Cmd>) {
         let mut reminder = Reminder::default();
         let mut last_touch: Option<chrono::NaiveDate> = None;
+        let mut last_where: Option<Whereabouts> = None;
         loop {
             let online = self.poll(&mut reminder);
+            if online {
+                self.report_where(&mut last_where);
+                self.load_board();
+            }
             // 生存印 (最終アクセス日) は起動直後と、日付が変わって最初の確認だけ書く。
             // 起動時だけにすると、何日もログオンしたままの PC が管理画面で「アクセス無し」に見える
             let today = now().date();
@@ -225,6 +262,65 @@ impl Worker {
             now(),
             done,
         );
+    }
+
+    /// 居場所 (ネットワークの生の値) を書く。値が変わったとき・設定の間隔ごと (ハートビート。既定 15 分)。
+    /// 失敗しても通知は止めない。
+    fn report_where(&self, last: &mut Option<Whereabouts>) {
+        let (enabled, heartbeat, away) = {
+            let s = self.shared.lock().unwrap();
+            (
+                s.snap.settings.locations_enabled,
+                s.snap.settings.location_heartbeat_minutes,
+                s.local.current_away(now()),
+            )
+        };
+        if !enabled {
+            return;
+        }
+        // 申告は自己申告。ネットワークの値も残す (管理者が VPN の様子を見られるように)。外れる時刻を過ぎると値が変わって書き直す
+        let net = Observation {
+            away: away.map(|(a, _)| a),
+            away_until: away.map(|(_, u)| u),
+            ..crate::net::observe()
+        };
+        if let Some(w) =
+            hatopo_core::next_whereabouts(last.as_ref(), &self.me, &net, true, now(), heartbeat)
+            && hatopo_core::write_whereabouts(self.loft.root(), &w).is_ok()
+        {
+            *last = Some(w);
+        }
+    }
+
+    /// ［場所と内線］を開いている間だけ、場所の登録と全員の居場所を読む。
+    fn load_board(&self) {
+        let (want, directory, stale) = {
+            let s = self.shared.lock().unwrap();
+            (
+                s.want_board && s.snap.settings.locations_enabled,
+                s.snap.directory.clone(),
+                s.snap.settings.location_stale_minutes(),
+            )
+        };
+        if !want {
+            return;
+        }
+        let root = self.loft.root();
+        let result = Locations::load(root).and_then(|locs| {
+            let all = hatopo_core::read_all_whereabouts(root)?;
+            Ok(hatopo_core::board(&locs, &directory, &all, now(), stale))
+        });
+        let mut s = self.shared.lock().unwrap();
+        match result {
+            Ok(b) => {
+                s.snap.board = Some(b);
+                s.snap.board_error = None;
+            }
+            // 最後に読めた内容は残す
+            Err(e) => s.snap.board_error = Some(format!("場所と内線を読めませんでした: {e}")),
+        }
+        drop(s);
+        self.ctx.request_repaint();
     }
 
     fn complete(&self, id: &str) {
@@ -529,6 +625,7 @@ mod tests {
                 seen: ["u".to_string()].into(),
                 ..Default::default()
             },
+            want_board: false,
         };
         assert_eq!(shared.pending(), 1, "既読の個別は完了するまで数える");
         assert!(!shared.has_unseen());

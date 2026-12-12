@@ -23,6 +23,9 @@ pub struct LocalState {
     pub mascot_scale: Option<u32>,
     /// 自分で選んだキャラクター (`character_icon\` の下のフォルダ名)。None なら settings.json の既定
     pub character: Option<String>,
+    /// トレイの「今日の居場所」で選んだ申告と、自動で外れる時刻
+    pub away: Option<hatopo_core::Away>,
+    pub away_until: Option<chrono::NaiveDateTime>,
 }
 
 impl LocalState {
@@ -53,6 +56,33 @@ impl LocalState {
             s.read.extend(old);
         }
         s
+    }
+
+    /// 今の申告 (外れる時刻を過ぎていれば None)。
+    pub fn current_away(
+        &self,
+        now: chrono::NaiveDateTime,
+    ) -> Option<(hatopo_core::Away, chrono::NaiveDateTime)> {
+        match (self.away, self.away_until) {
+            (Some(a), Some(until)) if now < until => Some((a, until)),
+            _ => None,
+        }
+    }
+
+    /// 申告する。`minutes` が None ならその日の終わりまで。`away` が None なら外す。
+    pub fn set_away(
+        &mut self,
+        away: Option<hatopo_core::Away>,
+        minutes: Option<i64>,
+        now: chrono::NaiveDateTime,
+    ) {
+        self.away = away;
+        self.away_until = away.map(|_| match minutes {
+            Some(m) => now + chrono::Duration::minutes(m),
+            None => (now.date() + chrono::Duration::days(1))
+                .and_hms_opt(0, 0, 0)
+                .unwrap(),
+        });
     }
 
     /// 既読・未読を切り替える (鳩の巣へは裏方が書く)。
@@ -125,6 +155,36 @@ pub struct ReadSync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn away_expires_at_end_of_day_or_after_minutes() {
+        use hatopo_core::Away;
+        let at = |d: u32, h: u32, m: u32| {
+            chrono::NaiveDate::from_ymd_opt(2026, 12, d)
+                .unwrap()
+                .and_hms_opt(h, m, 0)
+                .unwrap()
+        };
+        let mut s = LocalState::default();
+        assert_eq!(s.current_away(at(12, 9, 0)), None);
+        s.set_away(Some(Away::Home), None, at(12, 9, 0));
+        assert_eq!(
+            s.current_away(at(12, 23, 59)),
+            Some((Away::Home, at(13, 0, 0)))
+        );
+        assert_eq!(s.current_away(at(13, 0, 0)), None, "翌日は自動で外れる");
+        s.set_away(Some(Away::Meeting), Some(60), at(12, 10, 30));
+        assert_eq!(
+            s.current_away(at(12, 11, 29)),
+            Some((Away::Meeting, at(12, 11, 30)))
+        );
+        assert_eq!(s.current_away(at(12, 11, 30)), None, "1 時間で外れる");
+        s.set_away(None, None, at(12, 11, 0));
+        assert_eq!((s.away, s.away_until), (None, None));
+        // 古い state.json (申告なし) も読める
+        let old = LocalState::from_bytes(br#"{"mascot_hidden": true}"#);
+        assert_eq!(old.away, None);
+    }
 
     #[test]
     fn prune_keeps_only_alive_ids() {
