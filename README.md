@@ -16,6 +16,15 @@
 クリックするとマスコットのすぐ隣に一覧が開き、そこから Excel などのファイルを開けます。
 タスクトレイにも鳩が居て、未完了の件数をバッジで出します。
 
+<p align="center">
+  <img src="docs/manual/images/desktop.png" alt="画面右下の鳩のマスコットと、その隣に開いた便りの一覧" width="400">
+  <img src="docs/manual/images/list-open.png" alt="便りを開いたところ。本文・ファイルを開くボタン・完了と既読にするボタン" width="300">
+</p>
+
+利用者向けの使い方は **[使い方マニュアル (HTML)](docs/manual/index.html)** にまとめています。
+配布の zip では `HatoLoft\manual\index.html` に入っているので、共有フォルダから開いてもらえます。
+画面の例の名前・内線・連絡先は架空のものです。
+
 > **Windows 専用です。** VBA 用の DLL は 64bit 版 Excel 専用です。
 
 ## しくみ
@@ -126,6 +135,11 @@ icacls autostart /inheritance:r /grant:r "管理者のグループ:(OI)(CI)F" "�
 
 ## 管理画面 (HatoPoAdmin.exe)
 
+<p align="center">
+  <img src="docs/manual/images/admin-notices.png" alt="管理画面の通知の一覧" width="440">
+  <img src="docs/manual/images/admin-send.png" alt="管理画面の新しく送る画面" width="440">
+</p>
+
 鳩の巣に置いた `HatoPoAdmin.exe` を開くと、その鳩の巣を管理します (別の場所に置いたときは上の欄で選ぶ)。
 
 | 画面 | できること |
@@ -142,6 +156,11 @@ icacls autostart /inheritance:r /grant:r "管理者のグループ:(OI)(CI)F" "�
 - 最終アクセスは、各 PC の HatoPo が起動時・日付が変わって最初の確認・完了したときに (1 日 1 回程度) `status\` へ書いたものです
 
 ## 場所と内線 (居場所)
+
+<p align="center">
+  <img src="docs/manual/images/locations.png" alt="HatoPo の場所と内線の画面。場所ごとに内線番号といる人が並ぶ" width="300">
+  <img src="docs/manual/images/admin-locations.png" alt="管理画面の場所と内線。場所・内線・判定ルールの表と未登録のネットワーク" width="540">
+</p>
 
 建屋やフロアが分かれていると、課員がどこにいるか分からず、PC から離れて作業していると通知にも気づきません。
 ［設定］で「場所と内線」を入れると、HatoPo の一覧に［場所と内線］が出て、**場所ごとの内線番号と、いまそこで HatoPo を使っている人**が全員に見えます。
