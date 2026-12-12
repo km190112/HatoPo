@@ -8,7 +8,7 @@ use eframe::egui::{
     RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, ViewportBuilder,
     ViewportCommand, ViewportId,
 };
-use hatopo_core::{Directory, Kind, MASCOT_SCALES, Notice, Origin};
+use hatopo_core::{Away, Board, Directory, Extension, Kind, MASCOT_SCALES, Notice, Origin, Person};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
@@ -39,6 +39,16 @@ const RED: Color32 = Color32::from_rgb(0xD9, 0x3A, 0x36);
 const AMBER_BG: Color32 = Color32::from_rgb(0xFF, 0xF3, 0xD6);
 const RED_BG: Color32 = Color32::from_rgb(0xFD, 0xE7, 0xE6);
 
+/// 一覧の窓の中身。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum View {
+    List,
+    /// 著作権・ライセンス
+    About,
+    /// 場所ごとの内線といる人
+    Locations,
+}
+
 pub struct App {
     shared: SharedRef,
     cmd_tx: Sender<Cmd>,
@@ -53,8 +63,14 @@ pub struct App {
     char_menu_shown: Option<(Vec<String>, Option<String>)>,
     char_menu: Option<Submenu>,
     char_items: Vec<(Option<String>, CheckMenuItem)>,
-    /// 一覧の代わりに著作権・ライセンスを見せている
-    about: bool,
+    /// 一覧の窓に何を見せているか
+    view: View,
+    /// 裏方に［場所と内線］を読ませているか (開いた瞬間に今すぐ確認を頼むため)
+    board_wanted: bool,
+    /// ［場所と内線］の検索欄
+    board_query: String,
+    /// 自分のログオン名 (［場所と内線］で「あなたは今」を出す)
+    me_user: String,
     /// 前に見たモニターの構成 (変わったらケーブルの抜き挿しなど)
     monitors: Option<Vec<crate::win::Monitor>>,
     /// マスコットの窓 (実ピクセルで位置を見て動かすために覚える)
@@ -68,6 +84,9 @@ pub struct App {
     tray: Option<TrayIcon>,
     /// トレイの「大きさ」の各項目 (チェックを今の大きさに合わせる)
     scale_items: Vec<(u32, CheckMenuItem)>,
+    /// トレイの「今日の居場所」と、最後に合わせた (使えるか, 今の申告)
+    away_menu: Option<Submenu>,
+    away_shown: Option<(bool, Option<(Away, chrono::NaiveDateTime)>)>,
     /// 窓に当てた大きさ (%)。変わったら窓の大きさと位置を直す
     scale_applied: Option<u32>,
     /// Ctrl + ホイールで最後に段を変えた時刻 (1 回の操作で何段も進まないように)
@@ -116,7 +135,10 @@ impl App {
             char_menu_shown: None,
             char_menu: None,
             char_items: Vec::new(),
-            about: false,
+            view: View::List,
+            board_wanted: false,
+            board_query: String::new(),
+            me_user: Origin::current().user,
             monitors: None,
             mascot_hwnd: None,
             logged_start: false,
@@ -125,6 +147,8 @@ impl App {
             tray_imgs: HashMap::new(),
             tray: None,
             scale_items: Vec::new(),
+            away_menu: None,
+            away_shown: None,
             scale_applied: None,
             last_zoom_step: None,
             tray_key: (Tray::Inactive, usize::MAX, String::new()),
@@ -144,6 +168,7 @@ impl App {
         if let Some(t) = build_tray(&cc.egui_ctx, ui_tx, cmd_tx, &app.tray_imgs) {
             app.tray = Some(t.tray);
             app.scale_items = t.scales;
+            app.away_menu = Some(t.away);
             app.char_menu = Some(t.characters);
         }
         app
@@ -182,12 +207,17 @@ impl App {
                 UiMsg::OpenList => {
                     self.show_list = true;
                     self.focus_list = true;
-                    self.about = false;
+                    self.view = View::List;
                 }
                 UiMsg::OpenAbout => {
                     self.show_list = true;
                     self.focus_list = true;
-                    self.about = true;
+                    self.view = View::About;
+                }
+                UiMsg::OpenLocations => {
+                    self.show_list = true;
+                    self.focus_list = true;
+                    self.view = View::Locations;
                 }
                 UiMsg::SetCharacter(c) => self.set_character(c),
                 UiMsg::ToggleMascot => {
@@ -196,6 +226,7 @@ impl App {
                     s.local.save();
                 }
                 UiMsg::SetScale(p) => self.set_scale(p),
+                UiMsg::SetAway(a, minutes) => self.set_away(a, minutes),
                 UiMsg::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
                 UiMsg::Restart => {
                     if let Some(exe) = &self.restart_exe
@@ -213,6 +244,31 @@ impl App {
         let mut s = self.shared.lock().unwrap();
         s.local.mascot_scale = Some(clamp_scale(pct));
         s.local.save();
+    }
+
+    /// 「今日の居場所」を申告し (None で外す)、すぐ確認させる (裏方が居場所を書き直す)。
+    fn set_away(&mut self, away: Option<Away>, minutes: Option<i64>) {
+        {
+            let mut s = self.shared.lock().unwrap();
+            s.local
+                .set_away(away, minutes, chrono::Local::now().naive_local());
+            s.local.save();
+        }
+        self.away_shown = None;
+        let _ = self.cmd_tx.send(Cmd::Refresh);
+    }
+
+    /// トレイの「今日の居場所」を、場所と内線を使っているか・今の申告に合わせる (見出しに今の申告を出す)。
+    fn sync_away_menu(&mut self, enabled: bool, away: Option<(Away, chrono::NaiveDateTime)>) {
+        let shown = (enabled, away);
+        if self.away_shown == Some(shown) {
+            return;
+        }
+        if let Some(menu) = &self.away_menu {
+            menu.set_enabled(enabled);
+            menu.set_text(away_menu_title(away.filter(|_| enabled)));
+        }
+        self.away_shown = Some(shown);
     }
 
     /// 自分のキャラクターを覚える (管理者の既定より優先)。None で管理者の設定に戻す。
@@ -412,6 +468,12 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_messages(ctx);
         // 表示に要るものをまとめて写し取り、ロックを長く持たない
+        let away = self
+            .shared
+            .lock()
+            .unwrap()
+            .local
+            .current_away(chrono::Local::now().naive_local());
         let (snap, pending, unseen, hidden, saved_pos, my_scale, chosen) = {
             let s = self.shared.lock().unwrap();
             (
@@ -425,6 +487,18 @@ impl eframe::App for App {
             )
         };
         let scale_pct = clamp_scale(my_scale.unwrap_or(snap.settings.mascot_scale));
+        // ［場所と内線］を開いている間だけ裏方に全員の居場所を読ませる。開いた瞬間は今すぐ確認
+        if !snap.settings.locations_enabled && self.view == View::Locations {
+            self.view = View::List;
+        }
+        let want_board = self.show_list && self.view == View::Locations;
+        if want_board != self.board_wanted {
+            self.board_wanted = want_board;
+            self.shared.lock().unwrap().want_board = want_board;
+            if want_board {
+                let _ = self.cmd_tx.send(Cmd::Refresh);
+            }
+        }
         // 自分で選んだ絵が先。選んでいなければ管理者の設定 (読めてから)
         let want_character = chosen
             .clone()
@@ -435,6 +509,7 @@ impl eframe::App for App {
         self.char_names = character_choices(&snap.characters, chosen.as_deref());
         self.char_chosen = chosen;
         self.sync_character_menu();
+        self.sync_away_menu(snap.settings.locations_enabled, away);
 
         // --- マスコットの表示/非表示 ---
         let hidden = hidden || !snap.settings.show_mascot;
@@ -556,7 +631,7 @@ impl App {
         if resp.clicked() {
             self.show_list = !self.show_list;
             self.focus_list = self.show_list;
-            self.about = false;
+            self.view = View::List;
         }
         let hovered = resp.hovered();
         // マスコットの上で Ctrl + ホイール: 1 段ずつ大きく / 小さく
@@ -611,7 +686,7 @@ impl App {
             if ui.button("一覧を開く").clicked() {
                 self.show_list = true;
                 self.focus_list = true;
-                self.about = false;
+                self.view = View::List;
                 ui.close();
             }
             if ui.button("今すぐ確認").clicked() {
@@ -713,22 +788,27 @@ impl App {
                 if ui.button("今すぐ確認").clicked() {
                     let _ = self.cmd_tx.send(Cmd::Refresh);
                 }
-                let label = if self.about {
-                    "一覧へ戻る"
+                if self.view != View::List {
+                    if ui.button("一覧へ戻る").clicked() {
+                        self.view = View::List;
+                    }
                 } else {
-                    "HatoPo について"
-                };
-                if ui.button(label).clicked() {
-                    self.about = !self.about;
+                    if ui.button("HatoPo について").clicked() {
+                        self.view = View::About;
+                    }
+                    if snap.settings.locations_enabled && ui.button("場所と内線").clicked() {
+                        self.view = View::Locations;
+                    }
                 }
             });
         });
     }
 
     fn list_body(&mut self, ui: &mut egui::Ui, snap: &crate::worker::Snapshot) {
-        if self.about {
-            self.about_body(ui);
-            return;
+        match self.view {
+            View::About => return self.about_body(ui),
+            View::Locations => return self.locations_body(ui, snap),
+            View::List => {}
         }
         if let Some(reason) = snap.offline_reason.as_ref().filter(|_| !snap.online) {
             banner(
@@ -809,6 +889,95 @@ impl App {
             });
     }
 
+    /// 場所ごとの内線と、そこにいる人。管理者が HatoPoAdmin で登録した場所を、各 PC の報告で振り分ける。
+    fn locations_body(&mut self, ui: &mut egui::Ui, snap: &crate::worker::Snapshot) {
+        if let Some(e) = &snap.board_error {
+            banner(ui, AMBER_BG, e);
+        }
+        let Some(board) = &snap.board else {
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("場所と内線を読み込んでいます…").color(MUTED));
+            });
+            return;
+        };
+        let here = my_location(board, &self.me_user);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("あなたは今").color(MUTED));
+            ui.label(
+                RichText::new(here.unwrap_or("場所が分かりません"))
+                    .strong()
+                    .size(15.0)
+                    .color(INK),
+            );
+        });
+        ui.label(
+            RichText::new("PC の場所です。ご本人が PC のそばにいるとは限りません。")
+                .small()
+                .color(MUTED),
+        );
+        ui.label(
+            RichText::new(format!(
+                "灰色の人は {} 分以上報告がありません (PC が止まっているかもしれません)。\
+                 在宅・外出・会議・休みは、トレイの「今日の居場所」で選べます。",
+                snap.settings.location_stale_minutes()
+            ))
+            .small()
+            .color(MUTED),
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("探す").color(MUTED));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.board_query)
+                    .hint_text("名前・場所・内線番号")
+                    .desired_width(220.0),
+            );
+            if !self.board_query.is_empty() && ui.small_button("消す").clicked() {
+                self.board_query.clear();
+            }
+        });
+        let filtered = filter_board(board, &self.board_query);
+        let board = &filtered;
+        if !self.board_query.trim().is_empty() && board.cards.is_empty() && board.unknown.is_empty()
+        {
+            ui.label(RichText::new("見つかりません。").color(MUTED));
+        }
+        ui.add_space(6.0);
+        if snap.board.as_ref().is_some_and(|b| b.cards.is_empty()) {
+            banner(
+                ui,
+                AMBER_BG,
+                "場所がまだ登録されていません。管理者が HatoPoAdmin の［場所と内線］で登録します。",
+            );
+        }
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for c in &board.cards {
+                    location_card(
+                        ui,
+                        &c.location.name,
+                        &c.location.note,
+                        &c.location.extensions,
+                        &c.people,
+                        here == Some(c.location.name.as_str()),
+                    );
+                    ui.add_space(6.0);
+                }
+                if !board.unknown.is_empty() {
+                    location_card(
+                        ui,
+                        "場所が分からない人",
+                        "登録されていないネットワークにいるか、社外です。",
+                        &[],
+                        &board.unknown,
+                        false,
+                    );
+                }
+            });
+    }
+
     /// 著作権・ライセンス・GitHub へのリンク。
     fn about_body(&mut self, ui: &mut egui::Ui) {
         let mut open = None;
@@ -834,6 +1003,15 @@ impl App {
                     ui.label(
                         "HatoPoBlue など同梱のキャラクター画像は MIT License の対象外です。\
                          著作権は作者に帰属し、HatoPo をそのまま動かすために同梱しています。",
+                    );
+                });
+                about_section(ui, "居場所 (場所と内線)", |ui| {
+                    ui.label(
+                        "管理者が有効にしている場合、この PC のネットワーク (ゲートウェイ・IP アドレス・\
+                         Wi-Fi のアクセスポイント) と HatoPo の利用者名を鳩の巣に書き、\
+                         ［場所と内線］で全員に「どの場所にいるか」を見せます。\
+                         書くのはネットワークが変わったとき・一定の間隔 (既定 15 分)・終了時で、残すのは今いる場所だけです (履歴は残しません)。\
+                         トレイの「今日の居場所」で在宅・外出・会議・休みを選ぶと、ネットワークに関わらずその欄に出します (時間か日付が変わると自動で外れます)。",
                     );
                 });
                 about_section(ui, "使っているオープンソース", |ui| {
@@ -1075,6 +1253,124 @@ pub fn link_label(url: &str) -> String {
         .to_string()
 }
 
+/// 自分がいる場所の名前。どの場所にも当たらなければ None。
+fn my_location<'a>(board: &'a Board, me: &str) -> Option<&'a str> {
+    board
+        .cards
+        .iter()
+        .find(|c| c.people.iter().any(|p| p.user.eq_ignore_ascii_case(me)))
+        .map(|c| c.location.name.as_str())
+}
+
+/// ［場所と内線］の 1 枚。内線は大きく、選択してコピーできる文字にする。
+fn location_card(
+    ui: &mut egui::Ui,
+    name: &str,
+    note: &str,
+    extensions: &[Extension],
+    people: &[Person],
+    mine: bool,
+) {
+    let stroke = if mine {
+        Stroke::new(2.0_f32, BLUE)
+    } else {
+        Stroke::new(1.0_f32, Color32::from_rgb(0xD5, 0xDD, 0xEA))
+    };
+    egui::Frame::new()
+        .fill(Color32::WHITE)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(name).size(15.0).strong().color(INK));
+                if mine {
+                    ui.label(RichText::new("あなたはここ").small().color(BLUE));
+                }
+            });
+            if !note.is_empty() {
+                ui.label(RichText::new(note).small().color(MUTED));
+            }
+            for e in extensions {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("内線").color(MUTED));
+                    ui.add(
+                        egui::Label::new(RichText::new(&e.number).size(20.0).strong().color(BLUE))
+                            .selectable(true),
+                    );
+                    if !e.label.is_empty() {
+                        ui.label(RichText::new(&e.label).color(MUTED));
+                    }
+                });
+            }
+            ui.add_space(2.0);
+            if people.is_empty() {
+                ui.label(RichText::new("いま HatoPo を使っている人はいません").color(MUTED));
+            }
+            let now = chrono::Local::now().naive_local();
+            for p in people {
+                ui.horizontal_wrapped(|ui| {
+                    let color = if p.stale { MUTED } else { INK };
+                    ui.label(RichText::new(&p.name).color(color));
+                    // 個人の連絡先 (PHS・携帯)。選んでコピーできる
+                    if !p.phone.is_empty() {
+                        ui.label(RichText::new(format!("連絡先 {}", p.phone)).color(BLUE));
+                    }
+                    ui.label(RichText::new(when_text(p, now)).small().color(MUTED));
+                });
+            }
+        });
+}
+
+/// ［場所と内線］の検索。場所 (名前・メモ・内線番号) に当たればその場所の人を全員、
+/// 人 (名前・ログオン名・連絡先) に当たればその人だけを残す。空なら全部。大文字小文字は区別しない。
+fn filter_board(b: &Board, query: &str) -> Board {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return b.clone();
+    }
+    let hit = |s: &str| s.to_lowercase().contains(&q);
+    let person = |p: &&Person| hit(&p.name) || hit(&p.user) || hit(&p.phone);
+    let cards = b
+        .cards
+        .iter()
+        .filter_map(|c| {
+            let l = &c.location;
+            if hit(&l.name) || hit(&l.note) || l.extensions.iter().any(|e| hit(&e.number)) {
+                return Some(c.clone());
+            }
+            let people: Vec<Person> = c.people.iter().filter(person).cloned().collect();
+            (!people.is_empty()).then(|| hatopo_core::Card {
+                location: l.clone(),
+                people,
+            })
+        })
+        .collect();
+    let unknown = b.unknown.iter().filter(person).cloned().collect();
+    Board { cards, unknown }
+}
+
+/// `09:12 から ・ 最終確認 09:45`。今日でない時刻は日付も付ける。
+/// 最終確認が古い人は灰色で出すだけにし、注意書きは画面の上に 1 回だけ出す (1 人ずつ書くと折り返して見づらい Ken 指摘 2026-12-12)。
+fn when_text(p: &Person, now: chrono::NaiveDateTime) -> String {
+    let t = |at: chrono::NaiveDateTime| {
+        if at.date() == now.date() {
+            at.format("%H:%M").to_string()
+        } else {
+            at.format("%m/%d %H:%M").to_string()
+        }
+    };
+    let mut s = format!("{} から ・ 最終確認 {}", t(p.since), t(p.observed_at));
+    // 時間で外れる申告 (外出・会議) は、いつまでかを添える (今日いっぱいのものは添えない)
+    if let (Some(_), Some(until)) = (p.away, p.away_until)
+        && until.time() != chrono::NaiveTime::MIN
+    {
+        s.push_str(&format!(" ・ {} まで", t(until)));
+    }
+    s
+}
+
 fn banner(ui: &mut egui::Ui, fill: Color32, text: &str) {
     egui::Frame::new()
         .fill(fill)
@@ -1273,6 +1569,7 @@ struct TrayParts {
     tray: TrayIcon,
     scales: Vec<(u32, CheckMenuItem)>,
     characters: Submenu,
+    away: Submenu,
 }
 
 fn build_tray(
@@ -1291,6 +1588,19 @@ fn build_tray(
     for i in &items {
         let _ = menu.append(i);
     }
+    // 今日の居場所: 場所と内線を使っているときだけ押せる。見出しは描画のたびに今の申告へ合わせる
+    let away = Submenu::new(away_menu_title(None), false);
+    for (id, label) in AWAY_CHOICES {
+        let _ = away.append(&MenuItem::with_id(*id, *label, true, None));
+    }
+    let _ = away.append(&PredefinedMenuItem::separator());
+    let _ = away.append(&MenuItem::with_id(
+        "away:clear",
+        "申告を外す (ネットワークで判定)",
+        true,
+        None,
+    ));
+    let _ = menu.append(&away);
     // 大きさ: チェックは最初の描画 (apply_scale) で今の大きさに合わせる
     let size_menu = Submenu::new("マスコットの大きさ", true);
     let scales: Vec<(u32, CheckMenuItem)> = MASCOT_SCALES
@@ -1346,7 +1656,8 @@ fn build_tray(
                 .or_else(|| {
                     id.strip_prefix("char:")
                         .map(|n| UiMsg::SetCharacter(Some(n.to_string())))
-                }),
+                })
+                .or_else(|| away_msg(id)),
         };
         if let Some(m) = msg {
             let _ = tx1.send(m);
@@ -1379,7 +1690,50 @@ fn build_tray(
             tray,
             scales,
             characters: char_menu,
+            away,
         })
+}
+
+/// トレイの「今日の居場所」の選択肢 (ID は `away:<種類>:<分 または day>`)。
+const AWAY_CHOICES: &[(&str, &str)] = &[
+    ("away:home:day", "在宅 (今日いっぱい)"),
+    ("away:out:60", "外出 1 時間"),
+    ("away:out:120", "外出 2 時間"),
+    ("away:out:day", "外出 (今日いっぱい)"),
+    ("away:meeting:30", "会議 30 分"),
+    ("away:meeting:60", "会議 1 時間"),
+    ("away:meeting:120", "会議 2 時間"),
+    ("away:off:day", "休み (今日いっぱい)"),
+];
+
+/// トレイの項目 ID を「今日の居場所」の申告にする。
+fn away_msg(id: &str) -> Option<UiMsg> {
+    if id == "away:clear" {
+        return Some(UiMsg::SetAway(None, None));
+    }
+    let mut it = id.strip_prefix("away:")?.split(':');
+    let k = it.next()?;
+    let kind = Away::ALL.into_iter().find(|a| a.builtin_id() == k)?;
+    let minutes = match it.next()? {
+        "day" => None,
+        m => Some(m.parse::<i64>().ok().filter(|m| *m > 0)?),
+    };
+    Some(UiMsg::SetAway(Some(kind), minutes))
+}
+
+/// 「今日の居場所」の見出し。申告中なら `今日の居場所: 会議中 (11:30 まで)`。
+fn away_menu_title(away: Option<(Away, chrono::NaiveDateTime)>) -> String {
+    match away {
+        None => "今日の居場所 (在宅・外出・会議・休み)".into(),
+        Some((a, until)) if until.time() == chrono::NaiveTime::MIN => {
+            format!("今日の居場所: {} (今日いっぱい)", a.label_ja())
+        }
+        Some((a, until)) => format!(
+            "今日の居場所: {} ({} まで)",
+            a.label_ja(),
+            until.format("%H:%M")
+        ),
+    }
 }
 
 /// 日本語を表示するため Windows に入っているフォントを読む (exe を軽く保つため埋め込まない)。
@@ -1421,10 +1775,199 @@ fn setup_style(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Pos2, Vec2, anchored_min, character_choices, clamp_scale, link_label, mascot_size,
-        sender_label, step_scale,
+        AWAY_CHOICES, Extension, Pos2, UiMsg, Vec2, anchored_min, away_menu_title, away_msg,
+        character_choices, clamp_scale, filter_board, link_label, mascot_size, my_location,
+        sender_label, step_scale, when_text,
     };
-    use hatopo_core::{Directory, Member, Origin};
+    use hatopo_core::{Away, Board, Directory, Member, Origin, Person};
+
+    #[test]
+    fn when_text_shows_since_and_last_check_with_dates_only_when_needed() {
+        let at = |d: u32, h: u32, m: u32| {
+            chrono::NaiveDate::from_ymd_opt(2026, 12, d)
+                .unwrap()
+                .and_hms_opt(h, m, 0)
+                .unwrap()
+        };
+        let p = |since, seen, stale| Person {
+            user: "taro".into(),
+            name: "taro".into(),
+            host: "pc-1".into(),
+            since,
+            observed_at: seen,
+            stale,
+            phone: String::new(),
+            away: None,
+            away_until: None,
+        };
+        assert_eq!(
+            when_text(&p(at(12, 9, 12), at(12, 9, 45), false), at(12, 9, 50)),
+            "09:12 から ・ 最終確認 09:45"
+        );
+        assert_eq!(
+            when_text(&p(at(11, 8, 0), at(11, 17, 30), true), at(12, 9, 50)),
+            "12/11 08:00 から ・ 最終確認 12/11 17:30",
+            "古い人も注意書きは付けない (灰色で分かる)"
+        );
+    }
+
+    #[test]
+    fn when_text_adds_until_for_timed_declarations_only() {
+        let at = |h: u32, m: u32| {
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 12)
+                .unwrap()
+                .and_hms_opt(h, m, 0)
+                .unwrap()
+        };
+        let mut p = Person {
+            user: "taro".into(),
+            name: "taro".into(),
+            host: "pc-1".into(),
+            phone: String::new(),
+            since: at(9, 0),
+            observed_at: at(9, 30),
+            stale: false,
+            away: Some(Away::Meeting),
+            away_until: Some(at(11, 30)),
+        };
+        assert_eq!(
+            when_text(&p, at(9, 40)),
+            "09:00 から ・ 最終確認 09:30 ・ 11:30 まで"
+        );
+        p.away = Some(Away::Home);
+        p.away_until = Some(at(0, 0) + chrono::Duration::days(1));
+        assert_eq!(when_text(&p, at(9, 40)), "09:00 から ・ 最終確認 09:30");
+    }
+
+    #[test]
+    fn filter_board_matches_places_whole_and_people_individually() {
+        use hatopo_core::{Card, Location};
+        let t = chrono::NaiveDate::from_ymd_opt(2026, 12, 12)
+            .unwrap()
+            .and_hms_opt(9, 0, 0)
+            .unwrap();
+        let person = |user: &str, name: &str, phone: &str| Person {
+            user: user.into(),
+            name: name.into(),
+            host: "pc".into(),
+            phone: phone.into(),
+            since: t,
+            observed_at: t,
+            stale: false,
+            away: None,
+            away_until: None,
+        };
+        let card = |name: &str, ext: &str, people: Vec<Person>| Card {
+            location: Location {
+                id: name.into(),
+                name: name.into(),
+                extensions: vec![Extension {
+                    number: ext.into(),
+                    label: String::new(),
+                }],
+                ..Default::default()
+            },
+            people,
+        };
+        let b = Board {
+            cards: vec![
+                card(
+                    "本館 2F",
+                    "201",
+                    vec![
+                        person("taro", "山田 太郎", ""),
+                        person("hanako", "佐藤 花子", ""),
+                    ],
+                ),
+                card("倉庫", "401", vec![]),
+            ],
+            unknown: vec![person("Shiro", "shiro", "PHS 9999")],
+        };
+        assert_eq!(filter_board(&b, "  "), b);
+        let r = filter_board(&b, "花子");
+        assert_eq!(r.cards.len(), 1);
+        assert_eq!(r.cards[0].people.len(), 1, "当たった人だけ");
+        assert!(r.unknown.is_empty());
+        let r = filter_board(&b, "本館");
+        assert_eq!(r.cards[0].people.len(), 2, "場所に当たれば全員");
+        assert_eq!(filter_board(&b, "401").cards[0].location.name, "倉庫");
+        assert_eq!(filter_board(&b, "SHIRO").unknown.len(), 1);
+        assert_eq!(
+            filter_board(&b, "9999").unknown.len(),
+            1,
+            "連絡先でも探せる"
+        );
+        let none = filter_board(&b, "存在しない");
+        assert!(none.cards.is_empty() && none.unknown.is_empty());
+    }
+
+    #[test]
+    fn away_menu_ids_parse_and_title_shows_state() {
+        assert_eq!(
+            away_msg("away:meeting:60"),
+            Some(UiMsg::SetAway(Some(Away::Meeting), Some(60)))
+        );
+        assert_eq!(
+            away_msg("away:home:day"),
+            Some(UiMsg::SetAway(Some(Away::Home), None))
+        );
+        assert_eq!(away_msg("away:clear"), Some(UiMsg::SetAway(None, None)));
+        assert_eq!(away_msg("away:nap:60"), None);
+        assert_eq!(away_msg("away:out:-5"), None);
+        assert_eq!(away_msg("scale-100"), None);
+        for (id, _) in AWAY_CHOICES {
+            assert!(away_msg(id).is_some(), "{id}");
+        }
+        let d = chrono::NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+        assert_eq!(
+            away_menu_title(Some((Away::Meeting, d.and_hms_opt(11, 30, 0).unwrap()))),
+            "今日の居場所: 会議中 (11:30 まで)"
+        );
+        assert_eq!(
+            away_menu_title(Some((
+                Away::Home,
+                d.succ_opt().unwrap().and_hms_opt(0, 0, 0).unwrap()
+            ))),
+            "今日の居場所: 在宅 (今日いっぱい)"
+        );
+    }
+
+    #[test]
+    fn my_location_finds_my_card_ignoring_case() {
+        use hatopo_core::{Card, Location};
+        let t = chrono::NaiveDate::from_ymd_opt(2026, 12, 12)
+            .unwrap()
+            .and_hms_opt(9, 0, 0)
+            .unwrap();
+        let person = |u: &str| Person {
+            user: u.into(),
+            name: u.into(),
+            host: "pc-1".into(),
+            since: t,
+            observed_at: t,
+            stale: false,
+            phone: String::new(),
+            away: None,
+            away_until: None,
+        };
+        let card = |name: &str, people| Card {
+            location: Location {
+                id: name.into(),
+                name: name.into(),
+                ..Default::default()
+            },
+            people,
+        };
+        let b = Board {
+            cards: vec![
+                card("1F", vec![person("jiro")]),
+                card("2F", vec![person("Taro")]),
+            ],
+            unknown: vec![person("saburo")],
+        };
+        assert_eq!(my_location(&b, "taro"), Some("2F"));
+        assert_eq!(my_location(&b, "saburo"), None, "場所不明は None");
+    }
 
     #[test]
     fn sender_shows_directory_names_first_and_falls_back_to_ids() {
@@ -1435,7 +1978,7 @@ mod tests {
         let m = |id: &str, name: &str| Member {
             id: id.into(),
             name: name.into(),
-            note: String::new(),
+            ..Default::default()
         };
         let full = Directory {
             users: vec![m("taro", "山田 太郎")],

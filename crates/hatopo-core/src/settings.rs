@@ -17,6 +17,12 @@ pub struct Settings {
     pub show_mascot: bool,
     /// マスコットの既定の大きさ (%)。利用者が自分で選んでいなければこれを使う。
     pub mascot_scale: u32,
+    /// 居場所 (場所と内線) を使うか。true なら各 PC がネットワークを `status\where\` に書き、
+    /// HatoPo の一覧に［場所と内線］が出る。既定は使わない (居場所を集めるので管理者が決める)。
+    pub locations_enabled: bool,
+    /// 居場所のハートビート (分)。場所が変わらなくても、この間隔で「まだここにいる」と書き直す。
+    /// この 2 倍の時間報告が無い人は、画面で灰色にする。
+    pub location_heartbeat_minutes: u64,
 }
 
 impl Default for Settings {
@@ -27,9 +33,15 @@ impl Default for Settings {
             remind_minutes: 60,
             show_mascot: true,
             mascot_scale: 100,
+            locations_enabled: false,
+            location_heartbeat_minutes: 15,
         }
     }
 }
+
+/// ハートビートの下限 (共有を叩きすぎない) と上限 (これより長いと「今どこにいるか」が分からない)。
+pub const MIN_HEARTBEAT_MINUTES: u64 = 5;
+pub const MAX_HEARTBEAT_MINUTES: u64 = 60;
 
 /// マスコットの大きさとして選べる段階 (%)。
 pub const MASCOT_SCALES: [u32; 6] = [50, 75, 100, 125, 150, 200];
@@ -59,6 +71,13 @@ impl Settings {
                 "催促の間隔は 0〜{MAX_REMIND_MINUTES} 分にしてください (0 は催促しない)。"
             )));
         }
+        if !(MIN_HEARTBEAT_MINUTES..=MAX_HEARTBEAT_MINUTES)
+            .contains(&self.location_heartbeat_minutes)
+        {
+            return Err(Error::Invalid(format!(
+                "居場所の確認の間隔は {MIN_HEARTBEAT_MINUTES}〜{MAX_HEARTBEAT_MINUTES} 分にしてください。"
+            )));
+        }
         if !MASCOT_SCALES.contains(&self.mascot_scale) {
             return Err(Error::Invalid(format!(
                 "マスコットの大きさは {MASCOT_SCALES:?} % のどれかにしてください。"
@@ -71,6 +90,11 @@ impl Settings {
             ))
         })?;
         Ok(())
+    }
+
+    /// この時間報告が無い人を灰色にする (分)。ハートビート 2 回分。
+    pub fn location_stale_minutes(&self) -> u64 {
+        self.location_heartbeat_minutes * 2
     }
 
     /// `character_icon\` の下にあるキャラクターのフォルダ名。
@@ -107,6 +131,9 @@ impl Settings {
         match serde_json::from_slice::<Settings>(text) {
             Ok(mut s) => {
                 s.poll_seconds = s.poll_seconds.max(MIN_POLL_SECONDS);
+                s.location_heartbeat_minutes = s
+                    .location_heartbeat_minutes
+                    .clamp(MIN_HEARTBEAT_MINUTES, MAX_HEARTBEAT_MINUTES);
                 (s, None)
             }
             Err(e) => (
@@ -158,6 +185,14 @@ mod tests {
                 mascot_scale: 90,
                 ..Default::default()
             },
+            Settings {
+                location_heartbeat_minutes: 4,
+                ..Default::default()
+            },
+            Settings {
+                location_heartbeat_minutes: 61,
+                ..Default::default()
+            },
         ] {
             assert!(bad.save(dir.path()).is_err(), "{bad:?}");
         }
@@ -188,6 +223,20 @@ mod tests {
         assert_eq!(w, None);
         assert_eq!(s.character, "HatoPoPink");
         assert_eq!(s.poll_seconds, 60);
+    }
+
+    #[test]
+    fn heartbeat_defaults_to_15_is_clamped_and_stale_is_twice() {
+        let (s, _) = load_text(br#"{"locations_enabled": true}"#);
+        assert_eq!(
+            s.location_heartbeat_minutes, 15,
+            "古い settings.json は既定の 15 分"
+        );
+        assert_eq!(s.location_stale_minutes(), 30);
+        let (s, _) = load_text(br#"{"location_heartbeat_minutes": 1}"#);
+        assert_eq!(s.location_heartbeat_minutes, MIN_HEARTBEAT_MINUTES);
+        let (s, _) = load_text(br#"{"location_heartbeat_minutes": 999}"#);
+        assert_eq!(s.location_heartbeat_minutes, MAX_HEARTBEAT_MINUTES);
     }
 
     #[test]

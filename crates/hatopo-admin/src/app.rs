@@ -9,9 +9,10 @@ use chrono::{Local, NaiveDateTime};
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 use hatopo_core::{
-    Archived, CloseReason, Directory, Error, ImportResult, Kind, Loft, MASCOT_SCALES,
-    MAX_POLL_SECONDS, MAX_REMIND_MINUTES, MIN_POLL_SECONDS, Member, Notice, Origin, Settings,
-    Target, import_members_csv, merge_members,
+    Archived, Away, CloseReason, Directory, Error, Extension, ImportResult, Kind, Location,
+    Locations, Loft, MASCOT_SCALES, MAX_HEARTBEAT_MINUTES, MAX_POLL_SECONDS, MAX_REMIND_MINUTES,
+    MIN_HEARTBEAT_MINUTES, MIN_POLL_SECONDS, Member, Notice, Origin, Rule, RuleKind, Settings,
+    Target, board, import_members_csv, merge_members, unregistered,
 };
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -30,7 +31,15 @@ enum Tab {
     Archive,
     Users,
     Devices,
+    Locations,
     Settings,
+}
+
+/// 場所の編集中の 1 件。`original` が None なら新しく足す場所。
+struct LocationEdit {
+    location: Location,
+    original: Option<String>,
+    confirm_delete: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,7 +70,33 @@ struct ArchiveDetail {
     active: Vec<Notice>,
 }
 
+/// 取り次ぎの通知の (件名, 本文)。
+fn relay_message(who: &str, title: &str, place: &str) -> (String, String) {
+    (
+        format!("取り次ぎのお願い: {who} さんに声をかけてください"),
+        format!(
+            "{who} さん宛の通知「{title}」がまだ読まれていません。\n\
+             近く ({place}) にいたら、HatoPo を見るよう声をかけてください。\n\
+             声をかけたら［完了］を押してください。"
+        ),
+    )
+}
+
+/// 「取り次ぎを頼む」の下書き (確かめてから送る)。
+#[derive(Clone, Debug, PartialEq)]
+struct Relay {
+    /// 未読の人
+    user: String,
+    /// 未読の通知の件名
+    title: String,
+    /// 未読の人がいる場所
+    place: String,
+    /// 頼む相手 (同じ場所にいる人)
+    to: Vec<String>,
+}
+
 pub struct AdminApp {
+    relay: Option<Relay>,
     loft: Loft,
     loft_input: String,
     me: Origin,
@@ -96,6 +131,10 @@ pub struct AdminApp {
     m_edit: Option<MemberEdit>,
     m_search: String,
     m_import: Option<MemberImport>,
+
+    l_edit: Option<LocationEdit>,
+    /// 未登録のネットワークごとに選んだ割り当て先の場所 ID
+    l_assign: std::collections::HashMap<(RuleKind, String), String>,
 
     s_edit: Settings,
     show_gallery: bool,
@@ -172,6 +211,7 @@ impl AdminApp {
         });
         let today = now().date();
         let mut app = AdminApp {
+            relay: None,
             loft_input: loft.display().to_string(),
             loft: Loft::new(loft),
             me: Origin::current(),
@@ -202,6 +242,8 @@ impl AdminApp {
             m_edit: None,
             m_search: String::new(),
             m_import: None,
+            l_edit: None,
+            l_assign: Default::default(),
             s_edit: Settings::default(),
             show_gallery: false,
             textures: Default::default(),
@@ -303,6 +345,7 @@ impl eframe::App for AdminApp {
                     .inner_margin(egui::Margin::symmetric(14, 8)),
             )
             .show(ctx, |ui| self.header(ui));
+        self.relay_window(ctx);
 
         egui::SidePanel::left("nav")
             .resizable(false)
@@ -316,6 +359,16 @@ impl eframe::App for AdminApp {
                 .min_width(380.0)
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| self.editor(ui));
+                });
+        }
+
+        if self.tab == Tab::Locations && self.l_edit.is_some() {
+            egui::SidePanel::right("location-editor")
+                .resizable(true)
+                .default_width(470.0)
+                .min_width(400.0)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| self.location_editor(ui));
                 });
         }
 
@@ -364,6 +417,12 @@ impl eframe::App for AdminApp {
                 Tab::Archive => self.archive(ui),
                 Tab::Users => self.members(ui, Kind::User),
                 Tab::Devices => self.members(ui, Kind::Device),
+                // 診断の表まで下に長くなるので、タブ全体を縦に流す
+                Tab::Locations => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("locations-tab")
+                        .show(ui, |ui| self.locations(ui));
+                }
                 Tab::Settings => self.settings(ui),
             }
         });
@@ -425,6 +484,10 @@ impl AdminApp {
             (
                 Tab::Devices,
                 format!("端末 ({})", self.data.directory.devices.len()),
+            ),
+            (
+                Tab::Locations,
+                format!("場所と内線 ({})", self.data.locations.locations.len()),
             ),
             (Tab::Settings, "設定".to_string()),
         ];
@@ -720,8 +783,9 @@ impl AdminApp {
         });
 
         // まとめ送信は下の「同じ送信の状況」に既読も出すので、ここは 1 件ずつ送ったものだけ
+        let mut ask = None;
         if self.group_view.is_none() {
-            self.readers_table(ui, &n);
+            ask = self.readers_table(ui, &n);
         }
 
         if let Some((_, active, closed)) = &self.group_view {
@@ -753,7 +817,12 @@ impl AdminApp {
                             }
                             None => {
                                 ui.colored_label(BAD, "未読");
-                                ui.label("");
+                                // 気づいていない人へ取り次ぎの電話をかけられるように、居場所と近くの内線を出す
+                                if let Some(r) =
+                                    self.where_cell(ui, a.target.kind, &a.target.name, &a.title)
+                                {
+                                    ask = Some(r);
+                                }
                             }
                         }
                         ui.end_row();
@@ -776,10 +845,148 @@ impl AdminApp {
                     }
                 });
         }
+        if ask.is_some() {
+            self.relay = ask;
+        }
     }
 
-    /// 「既読にする」を押した人と、まだの人 (未読が上)。
-    fn readers_table(&self, ui: &mut egui::Ui, n: &Notice) {
+    /// 宛先の居場所と近くの内線 (場所と内線を使っていて、報告があるときだけ)。
+    fn where_label(&self, kind: Kind, name: &str) -> Option<String> {
+        if !self.data.settings.locations_enabled {
+            return None;
+        }
+        match kind {
+            Kind::User => self.data.where_of_user(name, now()),
+            Kind::Device => self.data.where_of_device(name),
+            Kind::Broadcast => None,
+        }
+    }
+
+    /// 未読の人の居場所と近くの内線。同じ場所に人がいれば［取り次ぎを頼む］も出し、押されたら下書きを返す。
+    fn where_cell(&self, ui: &mut egui::Ui, kind: Kind, name: &str, title: &str) -> Option<Relay> {
+        let Some(w) = self.where_label(kind, name) else {
+            ui.label("");
+            return None;
+        };
+        let mut ask = None;
+        // ボタンは場所の文字より前に置く (文字が長くても窓の端で切れない)
+        ui.horizontal(|ui| {
+            let b = (kind == Kind::User).then(|| {
+                board(
+                    &self.data.locations,
+                    &self.data.directory,
+                    &self.data.whereabouts,
+                    now(),
+                    self.data.settings.location_stale_minutes(),
+                )
+            });
+            if let Some((loc, near)) = b.as_ref().and_then(|b| hatopo_core::nearby(b, name)) {
+                let btn = ui
+                    .add_enabled(!near.is_empty(), egui::Button::new("取り次ぎを頼む").small())
+                    .on_hover_text(
+                        "同じ場所にいる人へ「声をかけてください」と通知を送ります (送る前に確かめます)",
+                    )
+                    .on_disabled_hover_text(
+                        "同じ場所に、最近報告のあった HatoPo の利用者がいません",
+                    );
+                if btn.clicked() {
+                    ask = Some(Relay {
+                        user: name.to_string(),
+                        title: title.to_string(),
+                        place: loc.name.clone(),
+                        to: near.iter().map(|p| p.user.clone()).collect(),
+                    });
+                }
+            }
+            ui.label(RichText::new(w).color(MUTED));
+        });
+        ask
+    }
+
+    /// 取り次ぎの通知の中身 (件名, 本文)。
+    fn relay_text(&self, r: &Relay) -> (String, String) {
+        let who = self
+            .data
+            .directory
+            .name_of(Kind::User, &r.user)
+            .unwrap_or(&r.user);
+        relay_message(who, &r.title, &r.place)
+    }
+
+    /// 取り次ぎを送る前の確かめ。送るのは同じ場所にいる人たちへの個別の通知 (同じ組)。
+    fn relay_window(&mut self, ctx: &egui::Context) {
+        let Some(r) = self.relay.clone() else { return };
+        let (title, body) = self.relay_text(&r);
+        let names: Vec<String> =
+            r.to.iter()
+                .map(|u| self.data.label(Kind::User, u))
+                .collect();
+        let mut send = false;
+        let mut cancel = false;
+        egui::Window::new("取り次ぎを頼む")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "送る相手 ({} 人): {}",
+                    names.len(),
+                    names.join("、")
+                ));
+                ui.add_space(6.0);
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(0xF4, 0xF6, 0xFA))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_max_width(460.0);
+                        ui.label(RichText::new(&title).strong());
+                        ui.label(&body);
+                    });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    send = ui
+                        .add(
+                            egui::Button::new(RichText::new("送る").color(Color32::WHITE)).fill(OK),
+                        )
+                        .clicked();
+                    cancel = ui.button("やめる").clicked();
+                });
+            });
+        if cancel {
+            self.relay = None;
+        }
+        if send {
+            let targets: Vec<Target> =
+                r.to.iter()
+                    .map(|u| Target {
+                        kind: Kind::User,
+                        name: u.clone(),
+                    })
+                    .collect();
+            let n = hatopo_core::NewNotice {
+                title,
+                body,
+                complete_button: Some(true),
+                ..Default::default()
+            };
+            match self.loft.add_many(&targets, &n, &self.me, now()) {
+                Ok(made) => {
+                    self.relay = None;
+                    self.reload();
+                    self.ok(format!(
+                        "{} 人に取り次ぎを頼みました ({})。",
+                        made.len(),
+                        names.join("、")
+                    ));
+                }
+                Err(e) => self.fail(format!("取り次ぎを送れませんでした: {e}")),
+            }
+        }
+    }
+
+    /// 「既読にする」を押した人と、まだの人 (未読が上)。押された［取り次ぎを頼む］の下書きを返す。
+    fn readers_table(&self, ui: &mut egui::Ui, n: &Notice) -> Option<Relay> {
+        let mut ask = None;
         let rows = self.data.read_rows(n);
         let read = rows.iter().filter(|r| r.mark.is_some()).count();
         ui.add_space(12.0);
@@ -802,6 +1009,11 @@ impl AdminApp {
             }
         };
         ui.label(RichText::new(head).strong());
+        if n.target.kind == Kind::Device
+            && let Some(w) = self.where_label(Kind::Device, &n.target.name)
+        {
+            ui.label(RichText::new(format!("この PC の場所: {w}")).color(MUTED));
+        }
         if n.target.kind == Kind::Broadcast && rows.is_empty() {
             ui.label(
                 RichText::new("名簿にユーザーがおらず、HatoPo を起動した人もまだいません。")
@@ -821,12 +1033,16 @@ impl AdminApp {
                         }
                         None => {
                             ui.colored_label(BAD, "未読");
-                            ui.label("");
+                            // 気づいていない人へ取り次ぎの電話をかけられるように、居場所と近くの内線を出す
+                            if let Some(x) = self.where_cell(ui, Kind::User, &r.user, &n.title) {
+                                ask = Some(x);
+                            }
                         }
                     }
                     ui.end_row();
                 }
             });
+        ask
     }
 
     fn save_edit(&mut self, n: &Notice, others: &[Notice]) {
@@ -1647,6 +1863,7 @@ impl AdminApp {
         let mut save = false;
         let mut delete = false;
         let mut cancel = false;
+        let locations = &self.data.locations;
         let Some(e) = self.m_edit.as_mut() else {
             return;
         };
@@ -1689,6 +1906,40 @@ impl AdminApp {
                     ui.label("メモ");
                     ui.add(egui::TextEdit::singleline(&mut e.member.note).desired_width(360.0));
                     ui.end_row();
+                    if e.kind == Kind::User {
+                        ui.label("連絡先");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut e.member.phone)
+                                .hint_text("PHS 1234・携帯 090-… (［場所と内線］で名前の横に出る)")
+                                .desired_width(360.0),
+                        );
+                        ui.end_row();
+                    }
+                    if e.kind == Kind::Device {
+                        ui.label("固定の場所");
+                        let current = locations
+                            .get(&e.member.location)
+                            .map(|l| l.name.clone())
+                            .unwrap_or_else(|| "固定しない (ネットワークで判定)".into());
+                        egui::ComboBox::from_id_salt("member-location")
+                            .selected_text(current)
+                            .width(240.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut e.member.location,
+                                    String::new(),
+                                    "固定しない (ネットワークで判定)",
+                                );
+                                for l in &locations.locations {
+                                    ui.selectable_value(
+                                        &mut e.member.location,
+                                        l.id.clone(),
+                                        &l.name,
+                                    );
+                                }
+                            });
+                        ui.end_row();
+                    }
                 });
             ui.horizontal(|ui| {
                 if ui
@@ -2035,6 +2286,32 @@ impl AdminApp {
                         .color(MUTED),
                 );
                 ui.end_row();
+
+                ui.label("場所と内線");
+                ui.checkbox(&mut self.s_edit.locations_enabled, "居場所を集めて全員に見せる");
+                ui.label(
+                    RichText::new("各 PC がネットワーク (ゲートウェイ・IP・Wi-Fi) を書き、HatoPo に［場所と内線］が出る。\n今いる場所だけを残す (履歴なし)。居場所を集めるので、使う前に利用者へ知らせてください")
+                        .color(MUTED),
+                );
+                ui.end_row();
+
+                ui.label("居場所の確認の間隔");
+                ui.add_enabled(
+                    self.s_edit.locations_enabled,
+                    egui::DragValue::new(&mut self.s_edit.location_heartbeat_minutes)
+                        .range(MIN_HEARTBEAT_MINUTES..=MAX_HEARTBEAT_MINUTES)
+                        .suffix(" 分"),
+                );
+                let per_hour = 60 / self.s_edit.location_heartbeat_minutes.max(1);
+                ui.label(
+                    RichText::new(format!(
+                        "場所が変わらなくても、この間隔で「まだここにいる」と書く。{} 分報告の無い人は灰色になる。\n\
+                         短いほど今の居場所に近くなるが、共有への書き込みが増える (1 人 1 時間に {per_hour} 回)",
+                        self.s_edit.location_stale_minutes()
+                    ))
+                    .color(MUTED),
+                );
+                ui.end_row();
             });
         ui.add_space(10.0);
         ui.horizontal(|ui| {
@@ -2077,6 +2354,511 @@ impl AdminApp {
     }
 }
 
+impl AdminApp {
+    // ------------------------------------------------------------------ 場所と内線
+    fn locations(&mut self, ui: &mut egui::Ui) {
+        ui.heading("場所と内線");
+        if let Some(e) = self.data.locations_error.clone() {
+            ui.colored_label(
+                BAD,
+                format!("locations.json が読めないので編集を止めています: {e}"),
+            );
+            return;
+        }
+        if !self.data.settings.locations_enabled {
+            ui.colored_label(
+                WARN,
+                "いまは使っていません。［設定］の「場所と内線」を入れると、各 PC が居場所を書き、HatoPo に［場所と内線］が出ます。",
+            );
+        }
+        ui.label(
+            RichText::new(
+                "判定の順: トレイの「今日の居場所」(在宅・外出・会議・休み) → 端末に固定した場所 (［端末］で設定) → Wi-Fi (BSSID) → サブネット (細かい方が先) → ゲートウェイ。\
+                 ルールを直すと、各 PC の更新を待たずに次の確認から反映されます。",
+            )
+            .small()
+            .color(MUTED),
+        );
+        ui.add_space(4.0);
+        if ui.button("＋ 場所を足す").clicked() {
+            self.l_edit = Some(LocationEdit {
+                location: Location {
+                    id: self.data.locations.next_id(),
+                    order: self
+                        .data
+                        .locations
+                        .locations
+                        .iter()
+                        .map(|l| l.order)
+                        .max()
+                        .map_or(1, |o| o + 1),
+                    ..Default::default()
+                },
+                original: None,
+                confirm_delete: false,
+            });
+        }
+        let t = now();
+        let b = board(
+            &self.data.locations,
+            &self.data.directory,
+            &self.data.whereabouts,
+            t,
+            self.data.settings.location_stale_minutes(),
+        );
+        let mut open: Option<Location> = None;
+        ui.label(
+            RichText::new("左端の名前をクリックすると直せます。")
+                .small()
+                .color(MUTED),
+        );
+        TableBuilder::new(ui)
+            .id_salt("locations")
+            .striped(true)
+            // 列幅を変えられるようにすると、区切りの縦線が下の「未登録のネットワーク」まで伸びる
+            .resizable(false)
+            .sense(egui::Sense::click())
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            // 長くなりやすい判定ルールは最後の列にし、はみ出た分は切ってマウスを載せると全文を出す
+            .column(Column::initial(170.0).at_least(110.0).clip(true))
+            .column(Column::initial(110.0).at_least(70.0).clip(true))
+            .column(Column::initial(200.0).at_least(100.0).clip(true))
+            .column(Column::remainder().at_least(120.0).clip(true))
+            .max_scroll_height(260.0)
+            .header(24.0, |mut h| {
+                for c in ["場所", "内線", "いま居る人", "判定ルール"] {
+                    h.col(|ui| {
+                        ui.strong(c);
+                    });
+                }
+            })
+            .body(|mut body| {
+                for c in &b.cards {
+                    let l = &c.location;
+                    // 在宅の場所が未登録のとき HatoPo が出す組み込みの欄。locations.json に無いので開かない
+                    let builtin = Away::from_builtin_id(&l.id).is_some();
+                    body.row(26.0, |mut row| {
+                        row.col(|ui| {
+                            let name = if builtin {
+                                format!("{} (組み込み)", l.name)
+                            } else {
+                                l.name.clone()
+                            };
+                            ui.add(egui::Label::new(name).selectable(false));
+                        });
+                        row.col(|ui| {
+                            let ext: Vec<&str> =
+                                l.extensions.iter().map(|e| e.number.as_str()).collect();
+                            ui.label(ext.join(" / "));
+                        });
+                        row.col(|ui| {
+                            let names: Vec<&str> =
+                                c.people.iter().map(|p| p.name.as_str()).collect();
+                            ui.label(names.join("、"));
+                        });
+                        row.col(|ui| {
+                            let rules: Vec<String> = l
+                                .rules
+                                .iter()
+                                .map(|r| format!("{} {}", r.kind.label_ja(), r.value))
+                                .collect();
+                            if builtin || l.home {
+                                ui.label("トレイの「今日の居場所」");
+                            } else if rules.is_empty() {
+                                ui.label("なし");
+                            } else {
+                                ui.label(rules.join("、")).on_hover_text(rules.join("\n"));
+                            }
+                        });
+                        if row.response().clicked() && !builtin {
+                            open = Some(l.clone());
+                        }
+                    });
+                }
+            });
+        if let Some(l) = open {
+            self.l_edit = Some(LocationEdit {
+                original: Some(l.id.clone()),
+                location: l,
+                confirm_delete: false,
+            });
+        }
+        if !b.unknown.is_empty() {
+            let names: Vec<&str> = b.unknown.iter().map(|p| p.name.as_str()).collect();
+            ui.label(format!("場所が分からない人: {}", names.join("、")));
+        }
+
+        ui.add_space(14.0);
+        ui.separator();
+        ui.label(RichText::new("未登録のネットワーク").strong());
+        let un = unregistered(
+            &self.data.locations,
+            &self.data.directory,
+            &self.data.whereabouts,
+        );
+        if un.is_empty() {
+            ui.label(
+                RichText::new(
+                    "どの場所にも当たらないネットワークはありません (各 PC が報告すると、ここに出ます)。",
+                )
+                .color(MUTED),
+            );
+            return;
+        }
+        ui.label(
+            RichText::new(
+                "どの場所にも当たらなかった値と、それが見えた人・PC です。1 台の値は細かい順 (Wi-Fi → サブネット → ゲートウェイ) に全部出るので、\
+                 フロアを見分けられる一番粗いものを選んで割り当ててください。",
+            )
+            .small()
+            .color(MUTED),
+        );
+        let mut assign: Option<(RuleKind, String, String)> = None;
+        egui::Grid::new("unregistered")
+            .striped(true)
+            .num_columns(4)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                for c in ["種類", "値", "見えた人 (PC)", "割り当て先"] {
+                    ui.strong(c);
+                }
+                ui.end_row();
+                for u in &un {
+                    ui.label(u.kind.label_ja());
+                    match &u.ssid {
+                        Some(s) => ui.label(format!("{}  ({s})", u.value)),
+                        None => ui.label(&u.value),
+                    };
+                    let seen: Vec<String> = u
+                        .seen
+                        .iter()
+                        .map(|(user, host)| {
+                            format!("{} ({host})", self.data.label(Kind::User, user))
+                        })
+                        .collect();
+                    ui.label(seen.join("、"));
+                    ui.horizontal(|ui| {
+                        let key = (u.kind, u.value.clone());
+                        let chosen = self.l_assign.entry(key).or_default();
+                        let text = self
+                            .data
+                            .locations
+                            .get(chosen)
+                            .map(|l| l.name.clone())
+                            .unwrap_or_else(|| "場所を選ぶ".into());
+                        egui::ComboBox::from_id_salt(("assign", u.kind, &u.value))
+                            .selected_text(text)
+                            .width(160.0)
+                            .show_ui(ui, |ui| {
+                                for l in &self.data.locations.locations {
+                                    ui.selectable_value(chosen, l.id.clone(), &l.name);
+                                }
+                            });
+                        if ui
+                            .add_enabled(!chosen.is_empty(), egui::Button::new("割り当てる"))
+                            .clicked()
+                        {
+                            assign = Some((u.kind, u.value.clone(), chosen.clone()));
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+        if let Some((kind, value, id)) = assign {
+            let mut locs = self.data.locations.clone();
+            if let Some(l) = locs.locations.iter_mut().find(|l| l.id == id) {
+                l.rules.push(Rule { kind, value });
+                let name = l.name.clone();
+                self.save_locations(locs, &format!("「{name}」に割り当てました。"));
+            }
+        }
+
+        ui.add_space(14.0);
+        ui.separator();
+        self.network_diagnostics(ui);
+    }
+
+    /// 各 PC が報告した生の値。思った場所に出ない人の理由 (Wi-Fi が取れない・VPN のアダプタ) を見るため。
+    fn network_diagnostics(&self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new(RichText::new("各 PC のネットワーク (診断)").strong())
+            .id_salt("net-diag")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(
+                        "HatoPo を使っている PC が報告した値です。「ほかのアダプタ」には VPN などが出ます。\n\
+                         Wi-Fi が「取れない」PC は、Windows の［設定］→［プライバシーとセキュリティ］→［位置情報］で\n\
+                         「デスクトップ アプリに位置情報へのアクセスを許可する」を入れると BSSID で判定できます。",
+                    )
+                    .small()
+                    .color(MUTED),
+                );
+                let mut rows: Vec<&hatopo_core::Whereabouts> =
+                    self.data.whereabouts.iter().filter(|w| w.online).collect();
+                rows.sort_by_key(|w| w.user.to_lowercase());
+                if rows.is_empty() {
+                    ui.label(RichText::new("まだ報告がありません。").color(MUTED));
+                    return;
+                }
+                // 列が多いので、右の編集欄が開いていても横に送って見られるようにする
+                egui::ScrollArea::horizontal()
+                    .id_salt("net-diag-h")
+                    .show(ui, |ui| self.network_grid(ui, &rows));
+            });
+    }
+
+    fn network_grid(&self, ui: &mut egui::Ui, rows: &[&hatopo_core::Whereabouts]) {
+        egui::Grid::new("net-diag-grid")
+            .striped(true)
+            .num_columns(6)
+            .spacing([14.0, 6.0])
+            .show(ui, |ui| {
+                for h in [
+                    "人 (PC)",
+                    "判定",
+                    "ゲートウェイ",
+                    "IPv4",
+                    "Wi-Fi",
+                    "ほかのアダプタ (VPN など)",
+                ] {
+                    ui.label(RichText::new(h).strong());
+                }
+                ui.end_row();
+                for w in rows.iter().copied() {
+                    ui.label(format!(
+                        "{} ({})",
+                        self.data.label(Kind::User, &w.user),
+                        w.host
+                    ));
+                    let place = match (
+                        hatopo_core::resolve(&self.data.locations, &self.data.directory, w),
+                        w.net.away,
+                    ) {
+                        (Some(l), _) => l.name.clone(),
+                        (None, Some(a)) => format!("{} (申告)", a.label_ja()),
+                        (None, None) => "場所不明".into(),
+                    };
+                    ui.label(place);
+                    ui.label(w.net.gateway.as_deref().unwrap_or("-"));
+                    ui.label(w.net.ipv4.as_deref().unwrap_or("-"));
+                    let wifi = match (&w.net.bssid, w.net.wifi) {
+                        (Some(b), _) => match &w.net.ssid {
+                            Some(s) => format!("{b} ({s})"),
+                            None => b.clone(),
+                        },
+                        (None, Some(s)) => s.label_ja().to_string(),
+                        (None, None) => "-".into(),
+                    };
+                    if w.net.bssid.is_none() && w.net.wifi == Some(hatopo_core::WifiState::Denied) {
+                        ui.colored_label(WARN, wifi);
+                    } else {
+                        ui.label(wifi);
+                    }
+                    ui.label(if w.net.others.is_empty() {
+                        "-".to_string()
+                    } else {
+                        w.net.others.join("\n")
+                    });
+                    ui.end_row();
+                }
+            });
+    }
+
+    fn location_editor(&mut self, ui: &mut egui::Ui) {
+        let mut save = false;
+        let mut delete = false;
+        let mut cancel = false;
+        let Some(e) = self.l_edit.as_mut() else {
+            return;
+        };
+        ui.heading(if e.original.is_some() {
+            "場所を直す"
+        } else {
+            "場所を足す"
+        });
+        egui::Grid::new("location-edit")
+            .num_columns(2)
+            .spacing([12.0, 8.0])
+            .show(ui, |ui| {
+                ui.label("名前 *");
+                ui.add(
+                    egui::TextEdit::singleline(&mut e.location.name)
+                        .hint_text("本館 2F 加工場")
+                        .desired_width(260.0),
+                );
+                ui.end_row();
+                ui.label("並び順");
+                ui.add(egui::DragValue::new(&mut e.location.order).range(-999..=999));
+                ui.end_row();
+                ui.label("メモ");
+                ui.add(
+                    egui::TextEdit::singleline(&mut e.location.note)
+                        .hint_text("目印など")
+                        .desired_width(260.0),
+                );
+                ui.end_row();
+                ui.label("在宅");
+                ui.vertical(|ui| {
+                    ui.checkbox(&mut e.location.home, "在宅の場所にする");
+                    ui.label(
+                        RichText::new(
+                            "トレイの「今日の居場所」で在宅を選んだ人をここに出す (1 つだけ)。\n\
+                             指定しなければ HatoPo が組み込みの「在宅」の欄に出す。\n\
+                             メモに「携帯へ」などと書いておくと、電話をかける人の手がかりになる",
+                        )
+                        .small()
+                        .color(MUTED),
+                    );
+                });
+                ui.end_row();
+            });
+
+        ui.add_space(8.0);
+        ui.label(RichText::new("内線").strong());
+        let mut drop_ext = None;
+        for (i, x) in e.location.extensions.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut x.number)
+                        .hint_text("123")
+                        .desired_width(90.0),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut x.label)
+                        .hint_text("どの電話か (加工場入口 など)")
+                        .desired_width(220.0),
+                );
+                if ui.small_button("消す").clicked() {
+                    drop_ext = Some(i);
+                }
+            });
+        }
+        if let Some(i) = drop_ext {
+            e.location.extensions.remove(i);
+        }
+        if ui.button("＋ 内線を足す").clicked() {
+            e.location.extensions.push(Extension::default());
+        }
+
+        ui.add_space(8.0);
+        ui.label(RichText::new("判定ルール").strong());
+        ui.label(
+            RichText::new("下の［未登録のネットワーク］から割り当てると、打ち込まずに足せます。")
+                .small()
+                .color(MUTED),
+        );
+        let mut drop_rule = None;
+        for (i, r) in e.location.rules.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt(("rule-kind", i))
+                    .selected_text(r.kind.label_ja())
+                    .width(120.0)
+                    .show_ui(ui, |ui| {
+                        for k in RuleKind::ALL {
+                            ui.selectable_value(&mut r.kind, k, k.label_ja());
+                        }
+                    });
+                let hint = match r.kind {
+                    RuleKind::Bssid => "aa:bb:cc:dd:ee:ff",
+                    RuleKind::Subnet => "192.168.12.0/24",
+                    RuleKind::Gateway => "192.168.12.1",
+                };
+                ui.add(
+                    egui::TextEdit::singleline(&mut r.value)
+                        .hint_text(hint)
+                        .desired_width(180.0),
+                );
+                if ui.small_button("消す").clicked() {
+                    drop_rule = Some(i);
+                }
+            });
+        }
+        if let Some(i) = drop_rule {
+            e.location.rules.remove(i);
+        }
+        if ui.button("＋ ルールを足す").clicked() {
+            e.location.rules.push(Rule {
+                kind: RuleKind::Subnet,
+                value: String::new(),
+            });
+        }
+
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add(egui::Button::new(RichText::new("保存").color(Color32::WHITE)).fill(OK))
+                .clicked()
+            {
+                save = true;
+            }
+            if ui.button("やめる").clicked() {
+                cancel = true;
+            }
+            if e.original.is_some() {
+                if e.confirm_delete {
+                    ui.label("この場所を消します。");
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("消す").color(Color32::WHITE))
+                                .fill(BAD),
+                        )
+                        .clicked()
+                    {
+                        delete = true;
+                    }
+                } else if ui.button("場所を消す…").clicked() {
+                    e.confirm_delete = true;
+                }
+            }
+        });
+        if cancel {
+            self.l_edit = None;
+        } else if save || delete {
+            let Some(e) = &self.l_edit else { return };
+            let mut locs: Locations = self.data.locations.clone();
+            if let Some(orig) = &e.original {
+                locs.locations.retain(|l| &l.id != orig);
+            }
+            let mut l = e.location.clone();
+            // 値の入っていない行は保存しない (足しただけで使わなかった行)
+            l.rules.retain(|r| !r.value.trim().is_empty());
+            if !delete {
+                locs.locations.push(l);
+            }
+            let msg = if delete {
+                "場所を消しました。"
+            } else {
+                "場所を保存しました。"
+            };
+            if self.save_locations(locs, msg) {
+                self.l_edit = None;
+            }
+        }
+    }
+
+    /// 保存して、成功したら `true`。
+    fn save_locations(&mut self, locs: Locations, msg: &str) -> bool {
+        match locs.save(self.loft.root(), &self.me, now()) {
+            Ok(saved) => {
+                self.data.locations = saved;
+                self.l_assign.clear();
+                self.ok(msg);
+                true
+            }
+            Err(e @ Error::Conflict { .. }) => {
+                self.fail(format!(
+                    "{e}\nほかの管理者が場所と内線を変えています。［再読込］してからやり直してください。"
+                ));
+                false
+            }
+            Err(e) => {
+                self.fail(e.to_string());
+                false
+            }
+        }
+    }
+}
+
 fn matches(r: &MemberRow, q: &str) -> bool {
     q.is_empty()
         || r.member.id.contains(q)
@@ -2107,6 +2889,22 @@ fn init_loft(root: &std::path::Path, settings: &Settings) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_message_names_person_notice_and_place() {
+        let (title, body) = relay_message("鈴木 次郎", "検査成績書の押印", "第 2 工場 加工場");
+        assert_eq!(
+            title,
+            "取り次ぎのお願い: 鈴木 次郎 さんに声をかけてください"
+        );
+        assert_eq!(
+            body,
+            "鈴木 次郎 さん宛の通知「検査成績書の押印」がまだ読まれていません。\n\
+             近く (第 2 工場 加工場) にいたら、HatoPo を見るよう声をかけてください。\n\
+             声をかけたら［完了］を押してください。"
+        );
+        assert!(!body.contains("  "), "行頭の空白が混ざらない");
+    }
 
     #[test]
     fn init_creates_folders_and_keeps_existing_settings() {
