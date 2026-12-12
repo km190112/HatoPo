@@ -218,11 +218,33 @@ impl Locations {
                 homes.join("・")
             )));
         }
+        // VPN は BSSID・サブネットより先に見るので、社内のサブネットと重なると社内の人まで取ってしまう
+        for (vk, vv) in rules.keys().filter(|(k, _)| *k == RuleKind::Vpn) {
+            let Some((vnet, vlen)) = parse_cidr(vv) else {
+                continue;
+            };
+            for ((sk, sv), place) in rules.iter().filter(|((k, _), _)| *k == RuleKind::Subnet) {
+                let Some((snet, slen)) = parse_cidr(sv) else {
+                    continue;
+                };
+                let len = vlen.min(slen);
+                if network(vnet, len) == network(snet, len) {
+                    return Err(Error::Invalid(format!(
+                        "{}「{vv}」が「{place}」の{}「{sv}」と重なっています。社内の PC まで VPN と判定してしまうので、範囲を狭めてください。",
+                        vk.label_ja(),
+                        sk.label_ja(),
+                    )));
+                }
+            }
+        }
         self.locations
             .sort_by(|a, b| (a.order, &a.name).cmp(&(b.order, &b.name)));
         Ok(())
     }
 }
+
+/// VPN のルールに書ける一番広い範囲 (/8 より広いと、関係の無い PC まで在宅にしてしまう)。
+pub const MIN_VPN_PREFIX: u8 = 8;
 
 /// ルールの値を比べられる形にそろえる。誤りなら理由を返す。
 pub fn normalize_rule(kind: RuleKind, value: &str) -> std::result::Result<String, String> {
@@ -243,6 +265,11 @@ pub fn normalize_rule(kind: RuleKind, value: &str) -> std::result::Result<String
                     "VPN のアドレス「{v}」の書き方が誤っています (範囲で書く。例 Tailscale は 100.64.0.0/10)。"
                 )
             })?;
+            if len < MIN_VPN_PREFIX {
+                return Err(format!(
+                    "VPN のアドレス「{v}」は範囲が広すぎます (/{MIN_VPN_PREFIX} 以上で書く。例 Tailscale は 100.64.0.0/10)。"
+                ));
+            }
             Ok(format!("{}/{len}", network(ip, len)))
         }
         RuleKind::Bssid => normalize_mac(v)
@@ -267,14 +294,16 @@ fn network(ip: Ipv4Addr, len: u8) -> Ipv4Addr {
 }
 
 /// VPN のアダプタのアドレスから、VPN のルールに書く範囲を見積もる。
-/// Tailscale など CGNAT の範囲 (100.64.0.0/10) はその範囲、1 台分 (/31・/32) は /24、ほかはそのサブネット。
+/// Tailscale など CGNAT の範囲 (100.64.0.0/10) はその範囲、1 台分 (/31・/32) は /24、
+/// /16 より広いものは /16、ほかはそのサブネット。
 pub fn suggest_vpn_range(ipv4_cidr: &str) -> Option<String> {
     let (ip, len) = parse_cidr(ipv4_cidr)?;
     let cgnat = Ipv4Addr::new(100, 64, 0, 0);
     if network(ip, 10) == cgnat {
         return Some(format!("{cgnat}/10"));
     }
-    let len = if len >= 31 { 24 } else { len };
+    // 1 台分は /24 に広げ、広すぎるもの (/16 より広い) は /16 に狭める
+    let len = if len >= 31 { 24 } else { len.max(16) };
     Some(format!("{}/{len}", network(ip, len)))
 }
 
@@ -1447,6 +1476,11 @@ mod tests {
             suggest_vpn_range("10.20.3.5/16").as_deref(),
             Some("10.20.0.0/16")
         );
+        assert_eq!(
+            suggest_vpn_range("10.1.2.3/8").as_deref(),
+            Some("10.1.0.0/16"),
+            "広すぎる範囲は狭める"
+        );
         assert_eq!(suggest_vpn_range("x"), None);
     }
 
@@ -1471,5 +1505,27 @@ mod tests {
         l.locations[0].home = true;
         assert_eq!(l.add_home_vpn_rule("10.8.0.0/24"), "本館 1F");
         assert_eq!(l.locations.len(), 3);
+    }
+
+    /// 自動の安全確認の指摘 (2026-12): 広すぎる VPN の範囲で全員が在宅になる
+    #[test]
+    fn vpn_rule_rejects_too_wide_ranges_and_overlap_with_office_subnets() {
+        assert!(normalize_rule(RuleKind::Vpn, "0.0.0.0/0").is_err());
+        assert!(normalize_rule(RuleKind::Vpn, "10.0.0.0/7").is_err());
+        assert!(normalize_rule(RuleKind::Vpn, "10.0.0.0/8").is_ok());
+
+        let with_vpn = |range: &str| {
+            let mut l = sample();
+            l.locations.push(Location {
+                home: true,
+                ..loc("loc-9", "在宅", 9, vec![rule(RuleKind::Vpn, range)])
+            });
+            l.normalize()
+        };
+        // sample の「本館 2F」は 192.168.0.0/16
+        let err = with_vpn("192.168.200.0/24").unwrap_err().to_string();
+        assert!(err.contains("重なっています"), "{err}");
+        assert!(with_vpn("192.0.0.0/8").is_err(), "広い側から重なっても拒む");
+        assert!(with_vpn("100.64.0.0/10").is_ok());
     }
 }
