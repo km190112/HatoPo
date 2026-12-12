@@ -17,6 +17,8 @@ use hatopo_core::{
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+/// 文字とプルダウン・ボタンを 1 行に並べるときの行の高さ (中央でそろえるため)
+const ROW_CONTROL_HEIGHT: f32 = 30.0;
 const OK: Color32 = Color32::from_rgb(0x1F, 0x8A, 0x4C);
 const WARN: Color32 = Color32::from_rgb(0xB0, 0x6A, 0x00);
 const BAD: Color32 = Color32::from_rgb(0xC6, 0x2F, 0x2F);
@@ -519,7 +521,7 @@ impl AdminApp {
 
     // ------------------------------------------------------------------ 通知
     fn notices(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
+        aligned_row(ui, |ui| {
             ui.label("種類");
             egui::ComboBox::from_id_salt("f-kind")
                 .selected_text(self.f_kind.map(kind_label).unwrap_or("すべて"))
@@ -601,7 +603,6 @@ impl AdminApp {
             RichText::new(
                 "左端の「種類」をクリックすると詳細が開きます。文字はドラッグで選んでコピーできます。複数の宛先へ送ったものは 1 行にまとめています。",
             )
-            .small()
             .color(MUTED),
         );
         let mut clicked: Option<Vec<Notice>> = None;
@@ -1299,7 +1300,7 @@ impl AdminApp {
 
     // ------------------------------------------------------------------ 完了の記録
     fn archive(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
+        aligned_row(ui, |ui| {
             ui.label("月");
             let before = self.a_month.clone();
             egui::ComboBox::from_id_salt("a-month")
@@ -1377,7 +1378,6 @@ impl AdminApp {
             RichText::new(
                 "左端の「閉じた日時」をクリックすると、誰がいつ完了したか・未完了の人の一覧が開きます。文字はドラッグで選んでコピーできます。",
             )
-            .small()
             .color(MUTED),
         );
         let mut clicked: Option<Vec<Archived>> = None;
@@ -1700,7 +1700,7 @@ impl AdminApp {
             &self.data.notices,
         );
         let unregistered = rows.iter().filter(|r| !r.registered).count();
-        ui.horizontal_wrapped(|ui| {
+        aligned_row(ui, |ui| {
             ui.heading(format!("{title}の名簿"));
             if ui.button(format!("＋ {title}を足す")).clicked() {
                 self.m_edit = Some(MemberEdit {
@@ -1716,23 +1716,23 @@ impl AdminApp {
                     .desired_width(180.0),
             );
         });
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             if ui.button(format!("CSV から{title}を取り込む")).clicked() {
                 self.import_members_from_csv(kind, id_label);
             }
             if ui.button("CSV に書き出す").clicked() {
                 self.export_members_to_csv(kind, title);
             }
-            ui.label(
+        });
+        // 説明は読みやすい大きさで、ボタンの下に別の行で出す
+        ui.label(
                 RichText::new(format!(
                     "{id_label},名前,メモ,{fourth_label} の順の CSV (UTF-8 または Shift-JIS)。\
 1 行目が見出しなら読み飛ばします。既に名簿にある{id_label}は上書きされます。\
 書き出した CSV を直してそのまま取り込めます ({fourth_label}の列が無い CSV なら{fourth_label}は今のまま)。"
                 ))
-                .small()
                 .color(MUTED),
             );
-        });
         if let Some(errors) = self
             .m_import
             .as_ref()
@@ -1760,7 +1760,6 @@ impl AdminApp {
             RichText::new(
                 "左端の ID をクリックすると直せます。文字はドラッグで選んでコピーできます。",
             )
-            .small()
             .color(MUTED),
         );
         egui::ScrollArea::horizontal().show(ui, |ui| {
@@ -2176,7 +2175,6 @@ impl AdminApp {
             RichText::new(
                 "［みんなの既定にする］を押したあと、下の［保存］で settings.json に書きます。絵が無いポーズは、利用者の HatoPo では同梱の HatoPoBlue の絵で補います。",
             )
-            .small()
             .color(MUTED),
         );
         let root = self.loft.root().join("character_icon");
@@ -2433,7 +2431,6 @@ impl AdminApp {
                 "判定の順: トレイの「今日の居場所」(在宅・外出・会議・休み) → 端末に固定した場所 (［端末］で設定) → VPN のアドレス → Wi-Fi (BSSID) → サブネット (細かい方が先) → ゲートウェイ。\
                  ルールを直すと、各 PC の更新を待たずに次の確認から反映されます。",
             )
-            .small()
             .color(MUTED),
         );
         ui.add_space(4.0);
@@ -2464,11 +2461,7 @@ impl AdminApp {
             self.data.settings.location_stale_minutes(),
         );
         let mut open: Option<Location> = None;
-        ui.label(
-            RichText::new("左端の名前をクリックすると直せます。")
-                .small()
-                .color(MUTED),
-        );
+        ui.label(RichText::new("左端の名前をクリックすると直せます。").color(MUTED));
         TableBuilder::new(ui)
             .id_salt("locations")
             .striped(true)
@@ -2571,7 +2564,6 @@ impl AdminApp {
                 "どの場所にも当たらなかった値と、それが見えた人・PC です。1 台の値は細かい順 (Wi-Fi → サブネット → ゲートウェイ) に全部出るので、\
                  フロアを見分けられる一番粗いものを選んで割り当ててください。",
             )
-            .small()
             .color(MUTED),
         );
         let mut assign: Option<(RuleKind, String, String)> = None;
@@ -2661,7 +2653,6 @@ impl AdminApp {
                          「デスクトップ アプリに位置情報へのアクセスを許可する」を入れると BSSID で判定できます。\n\
                          在宅で VPN をつないだ PC の［在宅のルールにする］を押すと、その VPN の範囲をつないでいる PC を在宅と判定します。",
                     )
-                    .small()
                     .color(MUTED),
                 );
                 let mut rows: Vec<&hatopo_core::Whereabouts> =
@@ -2806,7 +2797,6 @@ impl AdminApp {
                              指定しなければ HatoPo が組み込みの「在宅」の欄に出す。\n\
                              メモに「携帯へ」などと書いておくと、電話をかける人の手がかりになる",
                         )
-                        .small()
                         .color(MUTED),
                     );
                 });
@@ -2847,7 +2837,6 @@ impl AdminApp {
                 "下の［未登録のネットワーク］から割り当てると、打ち込まずに足せます。\n\
                  「VPN のアドレス」は、その範囲の VPN をつないでいる PC をこの場所にします (在宅の場所に付けます)。",
             )
-            .small()
             .color(MUTED),
         );
         let mut drop_rule = None;
@@ -3007,6 +2996,17 @@ fn find_place(locs: &Locations, text: &str) -> Option<String> {
         .find(|l| l.id == t)
         .or_else(|| locs.locations.iter().find(|l| l.name.trim() == t))
         .map(|l| l.id.clone())
+}
+
+/// 文字とプルダウン・ボタンを 1 行に並べ、縦の中央でそろえる。
+/// egui の横並びは最初の行の高さを `interact_size.y` で決め、後から高い部品が来ても先に置いた文字は動かない。
+/// その高さを行の間だけ部品に合わせて広げる。
+fn aligned_row<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = ROW_CONTROL_HEIGHT;
+        ui.horizontal(add).inner
+    })
+    .inner
 }
 
 #[cfg(test)]

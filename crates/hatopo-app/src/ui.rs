@@ -19,6 +19,8 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIc
 /// 100% のときのマスコットの窓の大きさ
 pub const MASCOT_SIZE: [f32; 2] = [220.0, 210.0];
 const LIST_SIZE: [f32; 2] = [560.0, 640.0];
+/// 文字とプルダウン・ボタンを 1 行に並べるときの行の高さ (中央でそろえるため)
+const ROW_CONTROL_HEIGHT: f32 = 30.0;
 /// 一覧の窓のタイトルバーと枠 (見えない縁を含む) の分。位置は外形、大きさは中身で指定するため
 const LIST_FRAME: [f32; 2] = [16.0, 48.0];
 /// 画面の構成が変わってから、マスコットを定位置へ戻すまで待つ時間 (Windows が窓を動かし終えるのを待つ)
@@ -911,7 +913,7 @@ impl App {
             .local
             .current_away(chrono::Local::now().naive_local());
         let mut chosen: Option<UiMsg> = None;
-        ui.horizontal(|ui| {
+        aligned_row(ui, |ui| {
             ui.label(RichText::new("あなたは今").color(MUTED));
             ui.label(
                 RichText::new(here.unwrap_or("場所が分かりません"))
@@ -1820,6 +1822,17 @@ fn setup_style(ctx: &egui::Context) {
             f.size = f.size.max(13.0);
         }
     });
+}
+
+/// 文字とプルダウン・ボタンを 1 行に並べ、縦の中央でそろえる。
+/// egui の横並びは最初の行の高さを `interact_size.y` で決め、後から高い部品が来ても先に置いた文字は動かない。
+/// その高さを行の間だけ部品に合わせて広げる。
+fn aligned_row<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = ROW_CONTROL_HEIGHT;
+        ui.horizontal(add).inner
+    })
+    .inner
 }
 
 #[cfg(test)]
