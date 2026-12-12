@@ -2430,7 +2430,7 @@ impl AdminApp {
         }
         ui.label(
             RichText::new(
-                "判定の順: トレイの「今日の居場所」(在宅・外出・会議・休み) → 端末に固定した場所 (［端末］で設定) → Wi-Fi (BSSID) → サブネット (細かい方が先) → ゲートウェイ。\
+                "判定の順: トレイの「今日の居場所」(在宅・外出・会議・休み) → 端末に固定した場所 (［端末］で設定) → VPN のアドレス → Wi-Fi (BSSID) → サブネット (細かい方が先) → ゲートウェイ。\
                  ルールを直すと、各 PC の更新を待たずに次の確認から反映されます。",
             )
             .small()
@@ -2519,8 +2519,12 @@ impl AdminApp {
                                 .iter()
                                 .map(|r| format!("{} {}", r.kind.label_ja(), r.value))
                                 .collect();
-                            if builtin || l.home {
+                            if builtin || (l.home && rules.is_empty()) {
                                 ui.label("トレイの「今日の居場所」");
+                            } else if l.home {
+                                let text =
+                                    format!("トレイの「今日の居場所」、{}", rules.join("、"));
+                                ui.label(&text).on_hover_text(rules.join("\n"));
                             } else if rules.is_empty() {
                                 ui.label("なし");
                             } else {
@@ -2632,11 +2636,20 @@ impl AdminApp {
 
         ui.add_space(14.0);
         ui.separator();
-        self.network_diagnostics(ui);
+        if let Some(range) = self.network_diagnostics(ui) {
+            let mut locs = self.data.locations.clone();
+            let name = locs.add_home_vpn_rule(&range);
+            self.save_locations(
+                locs,
+                &format!("「{name}」に VPN のアドレス {range} のルールを足しました。この範囲の VPN をつないだ PC は「{name}」に出ます。"),
+            );
+        }
     }
 
     /// 各 PC が報告した生の値。思った場所に出ない人の理由 (Wi-Fi が取れない・VPN のアダプタ) を見るため。
-    fn network_diagnostics(&self, ui: &mut egui::Ui) {
+    /// 戻り値は［在宅のルールにする］を押した VPN の範囲。
+    fn network_diagnostics(&self, ui: &mut egui::Ui) -> Option<String> {
+        let mut clicked = None;
         egui::CollapsingHeader::new(RichText::new("各 PC のネットワーク (診断)").strong())
             .id_salt("net-diag")
             .default_open(false)
@@ -2645,7 +2658,8 @@ impl AdminApp {
                     RichText::new(
                         "HatoPo を使っている PC が報告した値です。「ほかのアダプタ」には VPN などが出ます。\n\
                          Wi-Fi が「取れない」PC は、Windows の［設定］→［プライバシーとセキュリティ］→［位置情報］で\n\
-                         「デスクトップ アプリに位置情報へのアクセスを許可する」を入れると BSSID で判定できます。",
+                         「デスクトップ アプリに位置情報へのアクセスを許可する」を入れると BSSID で判定できます。\n\
+                         在宅で VPN をつないだ PC の［在宅のルールにする］を押すと、その VPN の範囲をつないでいる PC を在宅と判定します。",
                     )
                     .small()
                     .color(MUTED),
@@ -2660,11 +2674,17 @@ impl AdminApp {
                 // 列が多いので、右の編集欄が開いていても横に送って見られるようにする
                 egui::ScrollArea::horizontal()
                     .id_salt("net-diag-h")
-                    .show(ui, |ui| self.network_grid(ui, &rows));
+                    .show(ui, |ui| clicked = self.network_grid(ui, &rows));
             });
+        clicked
     }
 
-    fn network_grid(&self, ui: &mut egui::Ui, rows: &[&hatopo_core::Whereabouts]) {
+    fn network_grid(
+        &self,
+        ui: &mut egui::Ui,
+        rows: &[&hatopo_core::Whereabouts],
+    ) -> Option<String> {
+        let mut clicked = None;
         egui::Grid::new("net-diag-grid")
             .striped(true)
             .num_columns(6)
@@ -2711,14 +2731,37 @@ impl AdminApp {
                     } else {
                         ui.label(wifi);
                     }
-                    ui.label(if w.net.others.is_empty() {
-                        "-".to_string()
+                    if w.net.others.is_empty() {
+                        ui.label("-");
                     } else {
-                        w.net.others.join("\n")
-                    });
+                        ui.vertical(|ui| {
+                            for (i, text) in w.net.others.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    // ボタンを先に置く (後ろだと長いアダプタ名で右端に見切れる)
+                                    let range = w
+                                        .net
+                                        .other_ipv4
+                                        .get(i)
+                                        .and_then(|a| hatopo_core::suggest_vpn_range(a));
+                                    if let Some(range) = range
+                                        && ui
+                                            .small_button("在宅のルールにする")
+                                            .on_hover_text(format!(
+                                                "VPN のアドレス {range} をつないでいる PC を在宅と判定します"
+                                            ))
+                                            .clicked()
+                                    {
+                                        clicked = Some(range);
+                                    }
+                                    ui.label(text);
+                                });
+                            }
+                        });
+                    }
                     ui.end_row();
                 }
             });
+        clicked
     }
 
     fn location_editor(&mut self, ui: &mut egui::Ui) {
@@ -2800,9 +2843,12 @@ impl AdminApp {
         ui.add_space(8.0);
         ui.label(RichText::new("判定ルール").strong());
         ui.label(
-            RichText::new("下の［未登録のネットワーク］から割り当てると、打ち込まずに足せます。")
-                .small()
-                .color(MUTED),
+            RichText::new(
+                "下の［未登録のネットワーク］から割り当てると、打ち込まずに足せます。\n\
+                 「VPN のアドレス」は、その範囲の VPN をつないでいる PC をこの場所にします (在宅の場所に付けます)。",
+            )
+            .small()
+            .color(MUTED),
         );
         let mut drop_rule = None;
         for (i, r) in e.location.rules.iter_mut().enumerate() {
@@ -2816,6 +2862,7 @@ impl AdminApp {
                         }
                     });
                 let hint = match r.kind {
+                    RuleKind::Vpn => "100.64.0.0/10 (Tailscale)",
                     RuleKind::Bssid => "aa:bb:cc:dd:ee:ff",
                     RuleKind::Subnet => "192.168.12.0/24",
                     RuleKind::Gateway => "192.168.12.1",

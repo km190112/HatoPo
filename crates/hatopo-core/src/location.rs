@@ -17,20 +17,29 @@ use std::path::{Path, PathBuf};
 
 pub const LOCATIONS_FILE: &str = "locations.json";
 
-/// 判定ルールの種類。並び順がそのまま判定の優先順 (BSSID が一番細かい)。
+/// 判定ルールの種類。並び順がそのまま判定の優先順。
+/// VPN は「つないでいれば在宅」を表すので、家の Wi-Fi やルータより先に見る (v0.10.0 Ken 依頼)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RuleKind {
+    /// VPN などのアダプタの IPv4 がこの範囲にあれば当てはまる (例 Tailscale は 100.64.0.0/10)
+    Vpn,
     Bssid,
     Subnet,
     Gateway,
 }
 
 impl RuleKind {
-    pub const ALL: [RuleKind; 3] = [RuleKind::Bssid, RuleKind::Subnet, RuleKind::Gateway];
+    pub const ALL: [RuleKind; 4] = [
+        RuleKind::Vpn,
+        RuleKind::Bssid,
+        RuleKind::Subnet,
+        RuleKind::Gateway,
+    ];
 
     pub fn label_ja(self) -> &'static str {
         match self {
+            RuleKind::Vpn => "VPN のアドレス",
             RuleKind::Bssid => "Wi-Fi (BSSID)",
             RuleKind::Subnet => "サブネット",
             RuleKind::Gateway => "ゲートウェイ",
@@ -119,6 +128,35 @@ impl Locations {
         Ok(next)
     }
 
+    /// 在宅の場所に VPN のルールを足す (在宅の場所が無ければ「在宅」を作る)。戻り値はその場所の名前。
+    /// 同じルールが既にあれば足さない。
+    pub fn add_home_vpn_rule(&mut self, range: &str) -> String {
+        if !self.locations.iter().any(|l| l.home) {
+            let order = self.locations.iter().map(|l| l.order).max().unwrap_or(0) + 1;
+            let id = self.next_id();
+            self.locations.push(Location {
+                id,
+                name: "在宅".into(),
+                order,
+                home: true,
+                ..Default::default()
+            });
+        }
+        let l = self
+            .locations
+            .iter_mut()
+            .find(|l| l.home)
+            .expect("直前に在宅の場所を用意した");
+        let rule = Rule {
+            kind: RuleKind::Vpn,
+            value: range.to_string(),
+        };
+        if !l.rules.contains(&rule) {
+            l.rules.push(rule);
+        }
+        l.name.clone()
+    }
+
     /// まだ使われていない ID (`loc-1`, `loc-2`, …)。
     pub fn next_id(&self) -> String {
         let used: HashSet<&str> = self.locations.iter().map(|l| l.id.as_str()).collect();
@@ -199,6 +237,14 @@ pub fn normalize_rule(kind: RuleKind, value: &str) -> std::result::Result<String
             })?;
             Ok(format!("{}/{len}", network(ip, len)))
         }
+        RuleKind::Vpn => {
+            let (ip, len) = parse_cidr(v).ok_or_else(|| {
+                format!(
+                    "VPN のアドレス「{v}」の書き方が誤っています (範囲で書く。例 Tailscale は 100.64.0.0/10)。"
+                )
+            })?;
+            Ok(format!("{}/{len}", network(ip, len)))
+        }
         RuleKind::Bssid => normalize_mac(v)
             .ok_or_else(|| format!("BSSID「{v}」の書き方が誤っています (例 aa:bb:cc:dd:ee:ff)。")),
     }
@@ -218,6 +264,18 @@ fn mask(len: u8) -> u32 {
 
 fn network(ip: Ipv4Addr, len: u8) -> Ipv4Addr {
     Ipv4Addr::from(u32::from(ip) & mask(len))
+}
+
+/// VPN のアダプタのアドレスから、VPN のルールに書く範囲を見積もる。
+/// Tailscale など CGNAT の範囲 (100.64.0.0/10) はその範囲、1 台分 (/31・/32) は /24、ほかはそのサブネット。
+pub fn suggest_vpn_range(ipv4_cidr: &str) -> Option<String> {
+    let (ip, len) = parse_cidr(ipv4_cidr)?;
+    let cgnat = Ipv4Addr::new(100, 64, 0, 0);
+    if network(ip, 10) == cgnat {
+        return Some(format!("{cgnat}/10"));
+    }
+    let len = if len >= 31 { 24 } else { len };
+    Some(format!("{}/{len}", network(ip, len)))
 }
 
 /// `192.168.12.34/24` → `192.168.12.0/24`。読めなければ None。
@@ -268,6 +326,9 @@ pub struct Observation {
     /// 判定に使わなかったほかのアダプタ (VPN など)。`説明 192.168.10.5/24 gw 192.168.10.1` の形 (診断用)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub others: Vec<String>,
+    /// 判定に使わなかったほかのアダプタの IPv4 (`100.68.44.30/32` の形)。VPN のルールで在宅を見分ける
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_ipv4: Vec<String>,
 }
 
 /// トレイで選ぶ「今日の居場所」。ネットワークに関わらずこの欄に出す。
@@ -437,6 +498,26 @@ pub fn resolve<'a>(locs: &'a Locations, dir: &Directory, w: &Whereabouts) -> Opt
             .iter()
             .flat_map(|l| l.rules.iter().map(move |r| (l, r)))
     };
+    // VPN: ほかのアダプタ (と、VPN が主になっている場合に備えて主のアダプタ) の IPv4 が範囲にあれば
+    let addrs: Vec<Ipv4Addr> = w
+        .net
+        .other_ipv4
+        .iter()
+        .chain(w.net.ipv4.iter())
+        .filter_map(|a| parse_cidr(a).map(|(ip, _)| ip))
+        .collect();
+    if let Some((l, _, _)) = rules()
+        .filter(|(_, r)| r.kind == RuleKind::Vpn)
+        .filter_map(|(l, r)| parse_cidr(&r.value).map(|(net, len)| (l, net, len)))
+        .filter(|(_, net, len)| {
+            addrs
+                .iter()
+                .any(|ip| network(*ip, *len) == network(*net, *len))
+        })
+        .max_by_key(|(_, _, len)| *len)
+    {
+        return Some(l);
+    }
     if let Some(b) = w.net.bssid.as_deref().and_then(normalize_mac)
         && let Some((l, _)) = rules().find(|(_, r)| r.kind == RuleKind::Bssid && r.value == b)
     {
@@ -1279,5 +1360,116 @@ mod tests {
             "判定済みの人 (saburo) は出さない"
         );
         assert_eq!(u[0].ssid.as_deref(), Some("office"));
+    }
+
+    /// v0.10.0 Ken 依頼: VPN (Tailscale など) をつないでいれば在宅と判定する
+    #[test]
+    fn vpn_address_in_range_resolves_before_wifi_and_router() {
+        let mut l = sample();
+        l.locations.push(Location {
+            home: true,
+            ..loc(
+                "loc-9",
+                "在宅",
+                9,
+                vec![rule(RuleKind::Vpn, " 100.68.44.30/10 ")],
+            )
+        });
+        l.normalize().unwrap();
+        assert_eq!(
+            l.get("loc-9").unwrap().rules[0].value,
+            "100.64.0.0/10",
+            "範囲にそろえる"
+        );
+        let dir = Directory::default();
+        let t = NaiveDate::from_ymd_opt(2026, 12, 12)
+            .unwrap()
+            .and_hms_opt(9, 0, 0)
+            .unwrap();
+        // 家のルータが社内の範囲 (192.168.12.0/24) と同じでも、VPN があれば在宅
+        let home = Observation {
+            gateway: Some("192.168.12.1".into()),
+            ipv4: Some("192.168.12.34/24".into()),
+            bssid: Some("aa:bb:cc:dd:ee:01".into()),
+            other_ipv4: vec!["100.68.44.30/32".into()],
+            ..Default::default()
+        };
+        let got = resolve(&l, &dir, &w("taro", "pc-1", home.clone(), t));
+        assert_eq!(got.map(|x| x.id.as_str()), Some("loc-9"));
+        // VPN が切れれば社内の判定に戻る
+        let office = Observation {
+            other_ipv4: vec![],
+            ..home.clone()
+        };
+        let got = resolve(&l, &dir, &w("taro", "pc-1", office, t));
+        assert_eq!(got.map(|x| x.id.as_str()), Some("loc-3"));
+        // 範囲の外の VPN (別のアドレス) は当てはまらない
+        let other = Observation {
+            other_ipv4: vec!["10.8.0.2/24".into()],
+            ..home.clone()
+        };
+        let got = resolve(&l, &dir, &w("taro", "pc-1", other, t));
+        assert_eq!(got.map(|x| x.id.as_str()), Some("loc-3"));
+        // VPN が主のアダプタになっている (全部のトンネル) 場合も当てはまる
+        let full = Observation {
+            gateway: Some("100.64.0.1".into()),
+            ipv4: Some("100.70.1.2/32".into()),
+            ..Default::default()
+        };
+        let got = resolve(&l, &dir, &w("taro", "pc-1", full, t));
+        assert_eq!(got.map(|x| x.id.as_str()), Some("loc-9"));
+        // 書き方の誤りは拒む
+        assert!(normalize_rule(RuleKind::Vpn, "100.64.0.0").is_err());
+    }
+
+    #[test]
+    fn old_whereabouts_without_other_ipv4_still_load() {
+        let w: Whereabouts = serde_json::from_str(
+            r#"{"user":"taro","host":"pc-1","online":true,"gateway":"192.168.1.1","since":"2026-12-12T09:00:00","observed_at":"2026-12-12T09:00:00"}"#,
+        )
+        .unwrap();
+        assert!(w.net.other_ipv4.is_empty());
+        let text = serde_json::to_string(&w).unwrap();
+        assert!(!text.contains("other_ipv4"), "空なら書かない");
+    }
+
+    #[test]
+    fn vpn_range_is_suggested_from_adapter_address() {
+        assert_eq!(
+            suggest_vpn_range("100.68.44.30/32").as_deref(),
+            Some("100.64.0.0/10")
+        );
+        assert_eq!(
+            suggest_vpn_range("10.8.0.6/32").as_deref(),
+            Some("10.8.0.0/24")
+        );
+        assert_eq!(
+            suggest_vpn_range("10.20.3.5/16").as_deref(),
+            Some("10.20.0.0/16")
+        );
+        assert_eq!(suggest_vpn_range("x"), None);
+    }
+
+    #[test]
+    fn home_vpn_rule_goes_to_home_location_or_creates_one() {
+        let mut l = sample();
+        assert_eq!(l.add_home_vpn_rule("100.64.0.0/10"), "在宅");
+        assert_eq!(
+            l.add_home_vpn_rule("100.64.0.0/10"),
+            "在宅",
+            "2 回押しても 1 件"
+        );
+        let home: Vec<_> = l.locations.iter().filter(|x| x.home).collect();
+        assert_eq!(home.len(), 1);
+        assert_eq!(home[0].id, "loc-4");
+        assert_eq!(home[0].order, 4);
+        assert_eq!(home[0].rules, vec![rule(RuleKind::Vpn, "100.64.0.0/10")]);
+        l.normalize().unwrap();
+
+        // 在宅の場所が既にあればそこへ足す
+        let mut l = sample();
+        l.locations[0].home = true;
+        assert_eq!(l.add_home_vpn_rule("10.8.0.0/24"), "本館 1F");
+        assert_eq!(l.locations.len(), 3);
     }
 }
